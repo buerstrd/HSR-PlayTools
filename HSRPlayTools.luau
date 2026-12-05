@@ -14,27 +14,7 @@ local bindingsReady = pcall(function()
     assert(CS.RPG.Client.MouseInputController.Instance)
 end)
 if not bindingsReady then return nil end
-local desiredScale = 0.8
--- Reviewed exploration controllers using maze HUD components.
-local explorationPages = {
-    TownMainPage = true,
-    MazeMainPage = true,
-    ChallengeMainPage = true,
-    RaidMainPage = true,
-    RaidSpecialMainPage = true,
-    ChallengeActivityMainPage = true,
-    ChallengeTierceMazeMainPage = true,
-    RoleTrialMainPage = true,
-    FarmRelicMainPage = true,
-    AetherDivideMazeMainPage = true,
-    ChessRogueMazeMainPage = true,
-    RogueArcadeMazeMainPage = true,
-    RogueMagicMazeMainPage = true,
-    RogueTournMazeMainPage = true,
-    RogueTournRelicMazeMainPage = true,
-    TrainMainPage = true,
-}
-
+local desiredScale = 1.0
 -- ActivityPage hosts many separate requests. Only the selected Currency Wars
 -- background is known. Keep the page controller weakly while it is open.
 local activityView = setmetatable({}, {__mode = "v"})
@@ -161,7 +141,7 @@ if state.gyroSimulation == nil then
 end
 local permissionPreference = "HSRPlayTools.PermissionManagement"
 if state.permissionManagement == nil then
-    state.permissionManagement = UE.PlayerPrefs.GetInt(permissionPreference, 1) == 1
+    state.permissionManagement = UE.PlayerPrefs.GetInt(permissionPreference, 0) == 1
 end
 if __HSRMouseCapture then __HSRMouseCapture(state.altToggleMode and -2 or -3) end
 if not state.sensitivity then
@@ -236,25 +216,6 @@ end
 local function canvasCamera(object)
     local canvas=object:GetComponentInParent(typeof(UE.Canvas))
     if canvas and canvas.renderMode~=UE.RenderMode.ScreenSpaceOverlay then return canvas.worldCamera end
-end
-local function updateEntryHover(page,module)
-    local image=state.entryHoverImage
-    local entry=state.settingsTab
-    if not image or image:Equals(nil) or not entry or entry:Equals(nil) then return end
-    local hovered=false
-    if page=="MobilePhonePage" and UE.Application.isFocused and not state.playtoolsPageOpen and not module.IsShowSDKUI then
-        local camera=canvasCamera(entry)
-        local pos=UE.Input.mousePosition
-        local point=UE.Vector2(pos.x,pos.y)
-        local entryRect=entry:GetComponent(typeof(UE.RectTransform))
-        hovered=UE.RectTransformUtility.RectangleContainsScreenPoint(entryRect,point,camera)
-            and (not state.menuViewport or UE.RectTransformUtility.RectangleContainsScreenPoint(state.menuViewport,point,camera))
-    end
-    local opacity=hovered and 0.08 or 0
-    state.entryHoverAlpha=UE.Mathf.MoveTowards(state.entryHoverAlpha or 0,opacity,
-        UE.Time.unscaledDeltaTime*0.08/state.entryHoverDuration)
-    image.gameObject:SetActive(true)
-    image.color=UE.Color(1,1,1,state.entryHoverAlpha)
 end
 local function updateTransitions()
     if not state.uiTransitions then return end
@@ -458,9 +419,6 @@ local function disposeSettings()
     state.altModeTap=nil
     state.altModeTapTarget=nil
     state.altModeTapAction=nil
-    state.entryHoverImage=nil
-    state.entryHoverAlpha=nil
-    state.entryHoverDuration=nil
     state.menuViewport=nil
     state.settingsMenu=nil
     for _,key in ipairs({"settingsRoot","settingsTab"}) do
@@ -738,8 +696,7 @@ local function updateSettings()
         version.alignment=UE.TextAnchor.MiddleRight
         version.fontSize=16
         version.color=UE.Color(0.35,0.35,0.35,1)
-        local menu = UE.GameObject.Find("MobilePhoneMainPage(Clone)")
-        local appList = menu and menu.transform:Find("Content/Content/LeftPlane/AppListMask/AppList/Viewport/Content")
+        local appList = menu.transform:Find("Content/Content/LeftPlane/AppListMask/AppList/Viewport/Content")
         if not appList then error("ESC menu app list unavailable") end
         local template
         for i=0,appList.childCount-1 do
@@ -748,75 +705,30 @@ local function updateSettings()
         end
         if not template then error("ESC menu icon template unavailable") end
         local tab = UE.Object.Instantiate(template.gameObject, appList, false)
+        state.settingsTab=tab
         tab.name = "HSRPlayToolsMenuEntry"
         local tr=tab.transform
         tr.anchoredPosition = UE.Vector2(324,-648)
-        for i=0,tr.childCount-1 do tr:GetChild(i).gameObject:SetActive(false) end
         local nativeButton=tab:GetComponent(typeof(UE.UI.Button))
         nativeButton.onClick=UE.UI.Button.ButtonClickedEvent()
-        local hit=tab:GetComponent(typeof(UE.UI.Image))
-        if not hit then hit=tab:AddComponent(typeof(UE.UI.Image)) end
-        hit.color=UE.Color(0,0,0,0.01)
-        -- Clone the native tile background, including its tint and opacity.
-        local templateImages=template:GetComponentsInChildren(typeof(UE.UI.Image),true)
-        for i=0,templateImages.Length-1 do
-            local background=templateImages[i]
-            if background.name=="Image" and background.sprite and background.sprite.name=="WhiteBgV2" then
-                local nativeBackground=UE.Object.Instantiate(background.gameObject,tr,false)
-                nativeBackground.name="PlayToolsBackground"
-                nativeBackground:SetActive(true)
-                nativeBackground.transform:SetAsFirstSibling()
-                nativeBackground:GetComponent(typeof(UE.UI.Image)).raycastTarget=false
-                break
-            end
-        end
-        hit.raycastTarget=true
-        nativeButton.targetGraphic=hit
-        local hover=rect("PlayToolsHover",tr,0,0,96,96):AddComponent(typeof(UE.UI.Image))
-        hover.color=UE.Color(1,1,1,0)
-        hover.raycastTarget=false
-        state.entryHoverImage=hover
-        state.entryHoverAlpha=0
-        state.entryHoverDuration=math.max(0.08,nativeButton.colors.fadeDuration)
-        state.settingsTab=tab
-        -- Keep the native grid outline around the HSRP letter icon.
-        local menuImages=menu:GetComponentsInChildren(typeof(UE.UI.Image),true)
-        local outlineSprite, outlineColor
-        for i=0,menuImages.Length-1 do
-            local image=menuImages[i]
-            if image.sprite then
-                if image.sprite.name=="Outline2px" and not outlineSprite then
-                    outlineSprite,outlineColor=image.sprite,image.color
-                end
-            end
-        end
-        local icon=label(rect("PlayToolsIcon",tr,0,13,88,48),"HSR+")
-        icon.rectTransform.sizeDelta=UE.Vector2(88,48)
+
+        -- Keep AppName and HintBg on the cloned AnimatorButton hierarchy.
+        local caption=tr:Find("Root/AppName"):GetComponent(typeof(UE.UI.Text))
+        caption.text="增强工具"
+        local iconNode=tr:Find("Root/Icon")
+        local iconImage=iconNode:GetComponent(typeof(UE.UI.Image))
+        local iconColor=iconImage.color
+        iconImage.enabled=false
+        iconNode:GetComponent(typeof(UE.UI.Mask)).enabled=false
+        iconNode:Find("Mask").gameObject:SetActive(false)
+        local icon=label(rect("PlayToolsIcon",iconNode,0,0,88,56),"HSR+")
         icon.fontSize=28
         icon.fontStyle=UE.FontStyle.Bold
-        icon.color=UE.Color(1,1,1,1)
-        if outlineSprite then
-            local border=rect("PlayToolsBorder",tr,0,0,96,96):AddComponent(typeof(UE.UI.Image))
-            border.sprite=outlineSprite
-            border.type=UE.UI.Image.Type.Sliced
-            border.color=outlineColor
-            border.raycastTarget=false
-        end
-        local caption = label(rect("PlayToolsCaption", tr, 0, -28, 94, 28), "增强工具")
-        caption.fontSize = 14
-        caption.rectTransform.sizeDelta=UE.Vector2(94,28)
-        caption.resizeTextForBestFit=false
-        local nativeLabels=template:GetComponentsInChildren(typeof(UE.UI.Text),true)
-        for i=0,nativeLabels.Length-1 do
-            local native=nativeLabels[i]
-            if native.text and native.text~="" then
-                caption.font=native.font
-                caption.fontSize=native.fontSize
-                caption.fontStyle=native.fontStyle
-                break
-            end
-        end
-        caption.color = UE.Color(1,1,1,1)
+        icon.color=iconColor
+        icon.raycastTarget=false
+        local redDot=tr:Find("Root/RedDot")
+        if redDot and not redDot:Equals(nil) then redDot.gameObject:SetActive(false) end
+
         local scroll=appList:GetComponentInParent(typeof(UE.UI.ScrollRect))
         state.menuViewport=scroll and scroll.viewport or appList.parent
         local blocker = rect("InputBlocker", created.transform, 0, 0, 3840, 2160)
@@ -933,6 +845,13 @@ end
 state.applyUIScale=applyUIScale
 applyUIScale()
 
+local function worldWantsHiddenCursor(ui, page)
+    if CS.RPG.Client.UIUtils.IsAdventurePhase~=true then return false end
+    local top = ui:TopPage()
+    -- TopPage can still be the exploration HUD while a dialog is above it.
+    return top~=nil and tostring(top.Name)==page and top.IsHideCursor==true and ui:IsMazeMainPage(top)
+end
+
 -- Use the native cursor controller for Alt/UI state; macOS capture supplies
 -- relative movement where iOS Cursor.lockState is ineffective.
 if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
@@ -945,8 +864,8 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
         end
         pcall(syncWindowFocus)
         local ok = pcall(function()
-            local alt = __HSRMouseCapture(-1) == 1
             local tabWheel = UE.Input.GetKey(UE.KeyCode.Tab)
+            local escapeHeld = UE.Input.GetKey(UE.KeyCode.Escape)
             local ui = CS.RPG.Client.GlobalVars.s_UIManager
             local cursor = CS.RPG.Client.MouseInputController.Instance
             local current = UE.EventSystems.EventSystem.current
@@ -961,7 +880,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             if sessionChanged or state.runtimeUI~=ui or state.runtimeEvents~=current or state.runtimeModule~=module or state.runtimeCursor~=cursor then
                 -- Login can reuse the manager and EventSystem. Balance our force-show
                 -- request before discarding its owner and rebuilding session caches.
-                if state.playtoolsAlt then
+                if state.playtoolsAltPage then
                     pcall(function()
                         local previous=state.runtimeCursor or cursor
                         if previous and not previous:Equals(nil) then previous:CloseForceShowCursor() end
@@ -990,8 +909,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 state.avatarScrollRects=nil
                 state.layoutPage=nil
                 state.settingsFramePage=nil
-                state.playtoolsAlt=false
-                state.gameCursorVisible=nil
+                state.playtoolsAltPage=nil
                 state.nativeCursorReady=nil
                 state.cursorStyleRequested=nil
                 state.cursorAssetLoadAttempted=nil
@@ -1005,15 +923,33 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             end
             if page then state.runtimeLoginPage=loginPage end
             if not ui or not cursor or not current or not module then
+                __HSRMouseCapture(-5)
                 gyroLightConePanel = nil
                 updateGyroEffect(nil)
                 updateTransitions()
-                __HSRMouseCapture(0)
                 __HSRMouseCapture(-8)
                 return
             end
-            local gyroEligible = state.gyroSimulation and page and page~="" and not loginPage and not explorationPages[page]
-                and not module.IsShowSDKUI and not state.playtoolsPageOpen
+            local gameInputAvailable = not loginPage and not module.IsShowSDKUI and not state.playtoolsPageOpen
+            local worldHUD = gameInputAvailable and worldWantsHiddenCursor(ui, page)
+            local worldInput = worldHUD and not tabWheel and not escapeHeld
+            local sceneMouseMode = worldInput and (state.playtoolsAltPage==page or cursor.UseCursorMode==false)
+            local alt = __HSRMouseCapture(sceneMouseMode and -6 or -5)==1
+            if state.playtoolsAltPage and (not alt or not worldInput or state.playtoolsAltPage~=page) then
+                cursor:CloseForceShowCursor()
+                state.playtoolsAltPage=nil
+                ui:UpdateCursorState()
+                if worldInput then
+                    sceneMouseMode = cursor.UseCursorMode==false
+                    alt = __HSRMouseCapture(sceneMouseMode and -6 or -5)==1
+                end
+            end
+            if sceneMouseMode and not state.firstWorldEntered then
+                state.firstWorldEntered=__HSRMouseCapture(-11)==1
+                alt=__HSRMouseCapture(-1)==1
+            end
+            local gyroEligible = state.gyroSimulation and page~="" and gameInputAvailable
+                and not worldHUD and not tabWheel
             local gyroPage = gyroEligible and page or nil
             local lightConePreview = visibleLightConePreview(gyroPage)
             gyroLightConePanel = updateGyroEffect(gyroPage, lightConePreview) and lightConePreview or nil
@@ -1054,7 +990,6 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                     error("settings UI: " .. tostring(reason))
                 end
             end
-            updateEntryHover(page,module)
             local press,release=__HSRMouseCapture(-13)
             local target=state.altModeTapTarget
             if state.playtoolsPageOpen and target and not target:Equals(nil)
@@ -1076,15 +1011,9 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 end
             else state.altModeTap=nil end
             state.altPressSeen,state.altReleaseSeen=press,release
-            local world = explorationPages[page] == true
-            if world and not module.IsShowSDKUI and not state.firstWorldEntered then
-                state.firstWorldEntered=__HSRMouseCapture(-11)==1
-                alt=__HSRMouseCapture(-1)==1
-            end
-            __HSRMouseCapture(world and -6 or -5)
             -- Real taps on PlayTools-owned tiles; drag gestures remain scrolling.
             if page=="MobilePhonePage" and not state.playtoolsPageOpen and state.settingsTab
-                and not state.settingsTab:Equals(nil) and not (module and module.IsShowSDKUI) then
+                and not state.settingsTab:Equals(nil) and not module.IsShowSDKUI then
                 local entry=state.settingsTab.transform
                 local camera=canvasCamera(entry)
                 local function contains(rect,point)
@@ -1141,7 +1070,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 state.uiPointerGesture=false
                 state.uiGesturePage=page
             end
-            if pointerBegan and current then
+            if pointerBegan then
                 local hitUI=false
                 local function hitControl(position)
                     local event=UE.EventSystems.PointerEventData(current)
@@ -1171,21 +1100,12 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 require("Logic.NotifyManager").notify(CS.RPG.Client.NotifyType.UIUnLockCameraRotation,not blocked)
                 state.avatarRotationBlocked=blocked
             end
-            if cursor then
-                if alt and world and not tabWheel and not state.playtoolsAlt then
-                    cursor:ForceShowCursor()
-                    state.playtoolsAlt = true
-                elseif not alt and not tabWheel and state.playtoolsAlt then
-                    cursor:CloseForceShowCursor()
-                    if ui then ui:UpdateCursorState() end
-                    state.playtoolsAlt = false
-                end
+            if alt and sceneMouseMode and not state.playtoolsAltPage then
+                cursor:ForceShowCursor()
+                state.playtoolsAltPage=page
             end
-            if not world or (module and module.IsShowSDKUI) then
-                __HSRMouseCapture(-4)
-            end
-            local immersive = world and cursor and not cursor.UseCursorMode
-                and not alt and not tabWheel and not (state.uiPointerGesture or overScroll) and module and not module.IsShowSDKUI
+            local immersive = sceneMouseMode and not alt
+                and not (state.uiPointerGesture or overScroll)
             -- Lock before capture can recenter, rather than one frame later.
             local _,wasCaptured=__HSRMouseCapture(-1)
             if immersive and wasCaptured~=1 and not state.avatarRotationBlocked then
@@ -1243,7 +1163,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 __HSRMouseCapture(visible and state.nativeCursorReady and -7 or -8)
                 local target=nil
                 local nativeHoverButton=false
-                if current and visible then
+                if visible then
                     state.cursorEvent.position=UE.Vector2(pos.x,pos.y)
                     state.cursorHits:Clear()
                     current:RaycastAll(state.cursorEvent,state.cursorHits)
@@ -1261,7 +1181,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                         end
                     end
                 end
-                if module and state.cursorEvent then
+                if state.cursorEvent then
                     if not state.pointerHoverMethod then
                         local flags=CS.System.Enum.Parse(typeof(CS.System.Reflection.BindingFlags),"Instance, Public, NonPublic")
                         local methods=typeof(UE.EventSystems.BaseInputModule):GetMethods(flags)
@@ -1283,7 +1203,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                 -- Bridge only scrolling. Re-running ProcessMouseEvent also
                 -- dispatches button edges already handled by the game's input.
                 local wheel=UE.Input.mouseScrollDelta
-                if target and module and module.isActiveAndEnabled and (wheel.x~=0 or wheel.y~=0) then
+                if target and module.isActiveAndEnabled and (wheel.x~=0 or wheel.y~=0) then
                     local contract=typeof(UE.EventSystems.IScrollHandler)
                     if not state.scrollMethod then
                         state.scrollMethod=contract:GetMethod("OnScroll")
@@ -1308,7 +1228,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                     end
                     state.scrollArgs[0]=nil
                 end
-                if current then
+                do
                     local candidate=nil
                     if target and visible and not nativeHoverButton then
                         local handlers=target:GetComponentsInParent(typeof(UE.Component))
@@ -1341,14 +1261,6 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                     end
                 end
             end
-            -- Let the game own cursor styling; synchronize visibility only on
-            -- capture transitions instead of overriding its visible getter.
-            local showGameCursor=captured~=1
-            if state.gameCursorVisible~=showGameCursor then
-                if ui then ui:UpdateCursorState() end
-                UE.Cursor.visible=showGameCursor
-                state.gameCursorVisible=showGameCursor
-            end
             pcall(function()
                 local button=state.pendingHoverAnimator
                 local previous=state.activeHoverAnimator
@@ -1366,10 +1278,10 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             end)
         end)
         if not ok then
+            __HSRMouseCapture(-5)
             gyroLightConePanel = nil
             __HSRGyroPointer(0)
             pcall(hideGyroPrompt,true)
-            __HSRMouseCapture(0)
             __HSRMouseCapture(-8)
         end
     end)

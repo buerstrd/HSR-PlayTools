@@ -72,7 +72,6 @@ static int scale_baseline(lua_State *L) {
     return 3;
 }
 
-/* Runtime ARM64 hook. */
 /* ARM64 fixed-address hook. Trampoline instructions are copied from memory. */
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -144,12 +143,12 @@ static CGPoint gyro_pointer_position;
 static HSRQuaternion gyro_pointer_tilt;
 static void (*original_scroll_delta)(HSRFloat2 *);
 
-/* Cursor capture and focus lifecycle. */
 /* Focus-scoped macOS relative mouse capture for the iOS native PC controls. */
 static void reset_input_keys(void);
 static void clear_panel_keys(void);
 static bool panel_keyboard_blocked, panel_escape_pending, panel_escape_held;
 static bool capture_requested, capture_active, capture_feature_enabled;
+static bool scene_mouse_passthrough=true;
 static bool capture_api_ready;
 static bool capture_waits_for_alt=true;
 static bool initial_world_capture_used;
@@ -202,13 +201,12 @@ static bool alt_toggle_mode=true, alt_release_latched, alt_physical_previous;
 static int (*warp_mouse_cursor)(CGPoint);
 
 static bool alt_release_state(bool held, bool focused, bool eligible) {
-    if (!focused || !eligible) alt_release_latched=false;
-    else if (alt_toggle_mode && held && !alt_physical_previous) alt_release_latched=!alt_release_latched;
+    if (!focused) alt_release_latched=false;
+    else if (eligible && alt_toggle_mode && held && !alt_physical_previous) alt_release_latched=!alt_release_latched;
     alt_physical_previous=held;
     return alt_toggle_mode ? alt_release_latched : held;
 }
 static int (*associate_mouse_cursor)(bool);
-static id capture_focus_observer, capture_window_observer, capture_quit_observer;
 
 static bool native_alt_held(void) {
     Class event_class = objc_getClass("NSEvent");
@@ -238,15 +236,14 @@ static bool native_alt_released(void) {
     if (panel_keyboard_blocked) { alt_physical_previous=held; return true; }
     if (!focused) capture_waits_for_alt = true;
     if (capture_waits_for_alt) {
-        bool pressed = focused && held && !alt_physical_previous;
+        bool pressed = focused && !scene_mouse_passthrough && held && !alt_physical_previous;
         alt_physical_previous = held;
         alt_release_latched = false;
         if (!pressed) return true;
         capture_waits_for_alt = false;
         return false;
     }
-    return alt_release_state(held,focused,
-                             capture_requested || capture_active || alt_release_latched);
+    return alt_release_state(held,focused,!scene_mouse_passthrough);
 }
 
 static void center_mouse_cursor(void) {
@@ -282,7 +279,7 @@ static void release_mouse_capture(void) {
 static void update_mouse_capture(void) {
     bool focused = native_app_focused();
     bool alt = native_alt_released();
-    bool engage = capture_requested && focused && !alt;
+    bool engage = capture_requested && !scene_mouse_passthrough && focused && !alt;
     if (!engage) { capture_ready_frame=-1; release_mouse_capture(); return; }
     if (capture_active || !capture_api_ready) return;
     /* Allow the UI release/touch-end to finish before recentering. */
@@ -315,6 +312,8 @@ static void install_cursor_capture(void) {
     id center = ((id (*)(id, SEL))objc_msgSend)
         ((id)objc_getClass("NSNotificationCenter"), sel_registerName("defaultCenter"));
     SEL observe = sel_registerName("addObserverForName:object:queue:usingBlock:");
+    id (*add_observer)(id, SEL, id, id, id, void (^)(id)) =
+        (id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend;
     void (^release_on_focus_loss)(id) = ^(id notification) {
         (void)notification;
         show_system_cursor();
@@ -325,17 +324,16 @@ static void install_cursor_capture(void) {
         alt_release_latched=false;
         release_mouse_capture();
     };
-    capture_focus_observer = ((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)
-        (center, observe, capture_notification_name("NSApplicationDidResignActiveNotification"), nil, nil, release_on_focus_loss);
-    capture_window_observer = ((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)
-        (center, observe, capture_notification_name("NSWindowDidResignKeyNotification"), nil, nil, release_on_focus_loss);
-    capture_quit_observer = ((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)
-        (center, observe, capture_notification_name("NSApplicationWillTerminateNotification"), nil, nil, release_on_focus_loss);
+    add_observer(center, observe, capture_notification_name("NSApplicationDidResignActiveNotification"),
+                 nil, nil, release_on_focus_loss);
+    add_observer(center, observe, capture_notification_name("NSWindowDidResignKeyNotification"),
+                 nil, nil, release_on_focus_loss);
+    add_observer(center, observe, capture_notification_name("NSApplicationWillTerminateNotification"),
+                 nil, nil, release_on_focus_loss);
     atexit(release_mouse_capture);
     capture_api_ready = true;
 }
 
-static bool scene_mouse_passthrough;
 static int mouse_capture(lua_State *L) {
     int valid = 0;
     double requested = tonumberx(L, 1, &valid);
@@ -374,12 +372,12 @@ static int mouse_capture(lua_State *L) {
         return 1;
     }
     if (valid && requested==-10) {
+        // UI and session replacement must not discard the player's Alt choice.
         panel_keyboard_blocked=false;
         panel_escape_pending=false;
         clear_panel_keys();
         capture_requested=false;
-        capture_waits_for_alt=true;
-        alt_release_latched=false;
+        scene_mouse_passthrough=true;
         alt_physical_previous=native_alt_held();
         reset_input_keys();
         mouse_pending_x=mouse_pending_y=mouse_frame_x=mouse_frame_y=0;
@@ -400,8 +398,14 @@ static int mouse_capture(lua_State *L) {
             alt_physical_previous=native_alt_held();
         }
     }
-    if (valid && (requested == -5 || requested == -6)) scene_mouse_passthrough = requested == -5;
-    if (valid && requested == -4) alt_release_latched=false;
+    if (valid && (requested == -5 || requested == -6)) {
+        scene_mouse_passthrough = requested == -5;
+        if (scene_mouse_passthrough) {
+            capture_requested=false;
+            capture_ready_frame=-1;
+            release_mouse_capture();
+        }
+    }
     if (valid && (requested == 0 || requested == 1)) {
         capture_feature_enabled = true;
         capture_requested = requested == 1;
@@ -500,7 +504,7 @@ static int sensitivity_setting(lua_State *L) {
     if (valid && isfinite(value) && value>=0.25 && value<=5.0) mouse_sensitivity=value;
     double wheel = tonumberx(L,2,&valid);
     if (valid && isfinite(wheel) && wheel>=0.5 && wheel<=10.0) wheel_sensitivity=wheel;
-    pushnumber(L,mouse_sensitivity); return 1;
+    return 0;
 }
 
 static void mouse_sample_frame(void) {
@@ -782,7 +786,11 @@ static bool install_mouse_bridge(void) {
             if (native_alt_released() || !native_app_focused()) release_mouse_capture();
             if (type == 10) {
                 unsigned short key = ((unsigned short (*)(id, SEL))objc_msgSend)(event, sel_registerName("keyCode"));
-                if (key == 53) release_mouse_capture(); /* Escape */
+                if (key == 53) { /* Escape opens or dismisses the game menu. */
+                    capture_requested = false;
+                    capture_ready_frame = -1;
+                    release_mouse_capture();
+                }
                 if (key == 48 && !key_held[9]) { /* Tab wheel opening edge */
                     release_mouse_capture();
                     center_mouse_cursor();
@@ -972,7 +980,6 @@ static void initialize_playtools(lua_State *L) {
 static void process_native_input(lua_State *L) {
     if (!ready || !mouse_bridge_active) return;
     mouse_sample_frame();
-    update_mouse_capture();
     if (mouse_frame == last_ui_input_frame) return;
     int before = gettop(L);
     getfield(L, -10002, "__HSRNativeInputFrame"); /* LUA_GLOBALSINDEX */
