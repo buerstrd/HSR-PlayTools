@@ -911,6 +911,37 @@ local function clearHover()
     state.hoverSelectedObject,state.hoverPreviousSelection=nil,nil
 end
 
+-- Route free-cursor HUD clicks through the UI only, using the actual event
+-- coordinates even if both edges arrive before the next Unity frame.
+local function clickHUD(current,x,y,u,v)
+    local event=UE.EventSystems.PointerEventData(current)
+    local hits=state.pressHits or CS.System.Collections.Generic.List(typeof(UE.EventSystems.RaycastResult))()
+    local contract=typeof(UE.EventSystems.IPointerClickHandler)
+    local w,h=UE.Screen.width,UE.Screen.height
+    local function target(px,py)
+        event.position=UE.Vector2(px*w,py*h)
+        hits:Clear()
+        current:RaycastAll(event,hits)
+        if hits.Count==0 then return end
+        event.pointerCurrentRaycast=hits[0]
+        local object=hits[0].gameObject
+        return object:GetComponentInParent(contract)
+    end
+    local button=target(x,y)
+    if not button or button:Equals(nil) then return end
+    event.pressPosition=event.position
+    event.pointerPressRaycast=event.pointerCurrentRaycast
+    if target(u,v)~=button then return end
+    event.clickCount=1
+    event.eligibleForClick=true
+    event.pointerPress=button.gameObject
+    invokeHoverButton(button,"OnPointerDown",event)
+    if not button:Equals(nil) then invokeHoverButton(button,"OnPointerUp",event) end
+    if not button:Equals(nil) and button.gameObject.activeInHierarchy then
+        invokeHoverButton(button,"OnPointerClick",event)
+    end
+end
+
 local function worldWantsHiddenCursor(ui, page)
     if CS.RPG.Client.UIUtils.IsAdventurePhase~=true then return false end
     local top = ui:TopPage()
@@ -1015,6 +1046,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             end
             if page then state.runtimeLoginPage=loginPage end
             if not ui or not cursor or not current or not module then
+                __HSRMouseCapture(-18)
                 __HSRMouseCapture(-5)
                 gyroLightConePanel = nil
                 updateGyroEffect(nil)
@@ -1025,6 +1057,13 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             local gameInputAvailable = not loginPage and not module.IsShowSDKUI and not state.playtoolsPageOpen
             local worldHUD = gameInputAvailable and worldWantsHiddenCursor(ui, page)
             local worldInput = worldHUD and not tabWheel and not escapeHeld
+            local x,y,u,v=__HSRMouseCapture(worldInput and -17 or -18)
+            local sameHUD=state.hudPage==page
+            state.hudPage=worldInput and page or nil
+            if x and sameHUD then
+                clickHUD(current,x,y,u,v)
+                return
+            end
             local sceneMouseMode = worldInput and (state.playtoolsAltPage==page or cursor.UseCursorMode==false)
             local alt = __HSRMouseCapture(sceneMouseMode and -6 or -5)==1
             if state.playtoolsAltPage and (not alt or not worldInput or state.playtoolsAltPage~=page) then
@@ -1397,6 +1436,7 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             end)
         end)
         if not ok then
+            __HSRMouseCapture(-18)
             pcall(setRotationBlocked,false)
             __HSRMouseCapture(-5)
             gyroLightConePanel = nil

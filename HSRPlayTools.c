@@ -178,6 +178,8 @@ static double mouse_window_x, mouse_window_y;
 static double mouse_screen_width = 3840, mouse_screen_height = 2160;
 static int mouse_frame = -1;
 static bool ui_left_held;
+static bool hud_buttons, hud_pressed, hud_released, hud_cancelled;
+static CGPoint hud_down, hud_up;
 static int capture_ready_frame=-1;
 static bool (*original_cursor_visible)(void);
 static int (*original_cursor_lock)(void);
@@ -426,6 +428,20 @@ static void install_cursor_capture(void) {
 static int mouse_capture(lua_State *L) {
     int valid = 0;
     double requested = tonumberx(L, 1, &valid);
+    // Poll both edges together so a short click between frames is retained.
+    if (valid && (requested==-17 || requested==-18)) {
+        hud_buttons=requested==-17;
+        if (!hud_buttons) {
+            if (hud_pressed) hud_cancelled=true;
+            hud_released=false;
+            return 0;
+        }
+        if (!hud_released) return 0;
+        hud_released=false;
+        pushnumber(L,hud_down.x); pushnumber(L,hud_down.y);
+        pushnumber(L,hud_up.x); pushnumber(L,hud_up.y);
+        return 4;
+    }
     if (valid && (requested==-14 || requested==-15)) {
         bool blocked=requested==-14;
         if (blocked!=panel_keyboard_blocked) clear_panel_keys();
@@ -541,6 +557,7 @@ static void set_input_key(int key, bool down) {
     if (down) key_pending_down[key] = true; else key_pending_up[key] = true;
 }
 static void reset_input_keys(void) {
+    hud_buttons=hud_pressed=hud_released=false;
     ui_left_held=false;
     capture_ready_frame=-1;
     // Preserve release edges, but never replay a press or a wheel delta after focus loss.
@@ -598,6 +615,7 @@ static bool read_key(int key, int kind, bool (*fallback)(int)) {
 }
 
 static bool read_button(int key, int kind, bool (*fallback)(int)) {
+    if (key==0 && (hud_pressed || (hud_buttons && !capture_active))) return false;
     if (key == 1) return input_value(324, kind);
     if (scene_mouse_passthrough && !capture_active) return native_app_focused() && fallback(key);
     return key >= 0 && key <= 2 ? input_value(323 + key, kind) : fallback(key);
@@ -723,8 +741,7 @@ static void native_gyro_attitude(int index, HSRQuaternion *out) {
     };
 }
 
-static bool pointer_in_window(CGPoint *position) {
-    id window = native_focused_window();
+static bool window_point(id window, id event, CGPoint *position) {
     if (!window) return false;
     id view = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("contentView"));
     if (!view) return false;
@@ -733,7 +750,7 @@ static bool pointer_in_window(CGPoint *position) {
 
     // AppKit can stop sending mouse-moved events as the pointer leaves.
     CGPoint point = ((CGPoint (*)(id, SEL))objc_msgSend)
-        (window, sel_registerName("mouseLocationOutsideOfEventStream"));
+        (event ? event : window, sel_registerName(event ? "locationInWindow" : "mouseLocationOutsideOfEventStream"));
     point = ((CGPoint (*)(id, SEL, CGPoint, id))objc_msgSend)
         (view, sel_registerName("convertPoint:fromView:"), point, nil);
     double x = (point.x - bounds.origin.x) / bounds.size.width;
@@ -741,6 +758,10 @@ static bool pointer_in_window(CGPoint *position) {
     if (!isfinite(x) || !isfinite(y)) return false;
     *position=(CGPoint){x,y};
     return true;
+}
+
+static bool pointer_in_window(CGPoint *position) {
+    return window_point(native_focused_window(),nil,position);
 }
 
 static void sample_gyro_pointer(void) {
@@ -862,6 +883,27 @@ static bool install_mouse_bridge(void) {
         }
         if (panel_keyboard_blocked && type==12) return nil;
         bool focused = native_app_focused();
+        // A free-cursor HUD click must never also become a PlayCover touch.
+        if (type==1 && hud_buttons && !capture_active && focused && window==native_focused_window()
+            && window_point(window,event,&hud_down) && hud_down.x>=0 && hud_down.x<=1
+            && hud_down.y>=0 && hud_down.y<=1) {
+            hud_pressed=ui_left_held=true;
+            hud_cancelled=hud_released=false;
+            return nil;
+        }
+        if (hud_pressed && (type==6 || type==2)) {
+            if (type==6) {
+                CGPoint p;
+                if (!window_point(window,event,&p) ||
+                    hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
+                    hud_cancelled=true;
+            } else {
+                hud_pressed=ui_left_held=false;
+                hud_released=!hud_cancelled && hud_buttons && focused && window==native_focused_window()
+                    && window_point(window,event,&hud_up);
+            }
+            return nil;
+        }
         if (type==2) ui_left_held=false;
         if ((type==1 || type==2) && window && focused) {
             if (type==1) { ui_left_press++; ui_left_held=true; }
