@@ -916,7 +916,8 @@ end
 local function clickHUD(current,x,y,u,v)
     local event=UE.EventSystems.PointerEventData(current)
     local hits=state.pressHits or CS.System.Collections.Generic.List(typeof(UE.EventSystems.RaycastResult))()
-    local contract=typeof(UE.EventSystems.IPointerClickHandler)
+    local down=typeof(UE.EventSystems.IPointerDownHandler)
+    local click=typeof(UE.EventSystems.IPointerClickHandler)
     local w,h=UE.Screen.width,UE.Screen.height
     local function target(px,py)
         event.position=UE.Vector2(px*w,py*h)
@@ -925,21 +926,40 @@ local function clickHUD(current,x,y,u,v)
         if hits.Count==0 then return end
         event.pointerCurrentRaycast=hits[0]
         local object=hits[0].gameObject
-        return object:GetComponentInParent(contract)
+        local handler=object:GetComponentInParent(down) or object:GetComponentInParent(click)
+        return handler and handler.gameObject
     end
     local button=target(x,y)
     if not button or button:Equals(nil) then return end
     event.pressPosition=event.position
     event.pointerPressRaycast=event.pointerCurrentRaycast
     if target(u,v)~=button then return end
+    local releasePosition,releaseHit=event.position,event.pointerCurrentRaycast
     event.clickCount=1
     event.eligibleForClick=true
-    event.pointerPress=button.gameObject
-    invokeHoverButton(button,"OnPointerDown",event)
-    if not button:Equals(nil) then invokeHoverButton(button,"OnPointerUp",event) end
-    if not button:Equals(nil) and button.gameObject.activeInHierarchy then
-        invokeHoverButton(button,"OnPointerClick",event)
+    event.pointerPress=button
+    event.pointerId=-1
+    -- The minimap binds short-down on a sibling component of the Button.
+    -- Deliver each stage to every active handler on the same GameObject.
+    local args=CS.System.Array.CreateInstance(typeof(CS.System.Object),1)
+    args[0]=event
+    local function dispatch(contract,name)
+        if button:Equals(nil) or not button.activeInHierarchy then return end
+        local handlers=button:GetComponents(contract)
+        local method=contract:GetMethod(name)
+        for i=0,handlers.Length-1 do
+            local handler=handlers[i]
+            if handler and not handler:Equals(nil) and handler.isActiveAndEnabled then
+                method:Invoke(handler,CS.System.Reflection.BindingFlags.Default,nil,args,nil)
+            end
+        end
     end
+    event.position=event.pressPosition
+    event.pointerCurrentRaycast=event.pointerPressRaycast
+    dispatch(down,"OnPointerDown")
+    event.position,event.pointerCurrentRaycast=releasePosition,releaseHit
+    dispatch(typeof(UE.EventSystems.IPointerUpHandler),"OnPointerUp")
+    if event.eligibleForClick then dispatch(click,"OnPointerClick") end
 end
 
 local function worldWantsHiddenCursor(ui, page)
