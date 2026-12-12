@@ -699,7 +699,13 @@ static float read_axis(void *name, float (*fallback)(void *)) {
     if (panel_keyboard_blocked && axis!=3) return 0;
     if (axis && axis<=2 && warp_motion_suppressed()) return 0;
     if (axis && axis<=2 && capture_feature_enabled) {
-        if (capture_active || hud_buttons) return mouse_axis_value(axis);
+        if (capture_active) return mouse_axis_value(axis);
+        if (hud_buttons) {
+            // Prefer Unity's original drag scale. A quick drag may finish
+            // before the HUD hit test, leaving only the buffered motion.
+            float native=hud_drag ? fallback(name) : 0;
+            return fabsf(native)<0.00001f ? mouse_axis_value(axis) : native;
+        }
         /* Free-pointer motion is UI input; only a held-button drag owns
          * camera axes. Do not leave idle UI movement in the game's axes. */
         if (!ui_left_held) return 0;
@@ -859,12 +865,12 @@ static int mouse_dimensions(lua_State *L) {
     return 0;
 }
 
-static void accumulate_mouse_delta(id event, double *x, double *y) {
+static void accumulate_mouse_delta(id event, double *x, double *y, double sensitivity) {
     double dx=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaX"));
     double dy=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaY"));
     if (isfinite(dx) && isfinite(dy)) {
-        *x+=dx*0.1*mouse_sensitivity;
-        *y-=dy*0.1*mouse_sensitivity;
+        *x+=dx*0.1*sensitivity;
+        *y-=dy*0.1*sensitivity;
     }
 }
 
@@ -934,8 +940,12 @@ static bool install_mouse_bridge(void) {
                 mouse_position_valid=true;
                 if (hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
                     hud_cancelled=true;
-                if (hud_probe) accumulate_mouse_delta(event,&hud_dx,&hud_dy);
-                else if (hud_drag) accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y);
+                if (hud_probe) accumulate_mouse_delta(event,&hud_dx,&hud_dy,1.0);
+                else if (hud_drag) {
+                    accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y,1.0);
+                    // Forward motion only. The button edges stay out of gameplay.
+                    return event;
+                }
             } else {
                 hud_pressed=ui_left_held=false;
                 bool valid_release=hud_buttons && focused && window==native_focused_window()
@@ -997,7 +1007,7 @@ static bool install_mouse_bridge(void) {
         }
         // During capture Unity reads the center. Only relative motion is needed.
         if (motion && capture_active) {
-            accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y);
+            accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y,mouse_sensitivity);
             return nil;
         }
         if (pointer_event) {
