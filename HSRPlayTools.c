@@ -180,6 +180,14 @@ static int mouse_frame = -1;
 static bool ui_left_held;
 static bool hud_buttons, hud_pressed, hud_released, hud_cancelled;
 static CGPoint hud_down, hud_up;
+static bool hud_probe, hud_drag;
+static double hud_dx,hud_dy;
+
+static void flush_hud_drag(void) {
+    mouse_pending_x+=hud_dx;
+    mouse_pending_y+=hud_dy;
+    hud_dx=hud_dy=0;
+}
 static int capture_ready_frame=-1;
 static bool (*original_cursor_visible)(void);
 static int (*original_cursor_lock)(void);
@@ -428,17 +436,26 @@ static void install_cursor_capture(void) {
 static int mouse_capture(lua_State *L) {
     int valid = 0;
     double requested = tonumberx(L, 1, &valid);
-    // Poll both edges together so a short click between frames is retained.
+    // Only a press that started outside the HUD can drive the camera axes.
+    if (valid && requested==-19 && hud_buttons && !capture_active) {
+        hud_drag=hud_pressed;
+        flush_hud_drag();
+        return 0;
+    }
     if (valid && (requested==-17 || requested==-18)) {
         hud_buttons=requested==-17;
         if (!hud_buttons) {
             if (hud_pressed) hud_cancelled=true;
-            hud_released=false;
+            hud_probe=hud_drag=hud_released=false;
+            hud_dx=hud_dy=0;
             return 0;
         }
-        if (!hud_released) return 0;
-        hud_released=false;
+        if (!hud_probe && !hud_released) return 0;
+        if (!hud_probe) hud_dx=hud_dy=0;
+        hud_probe=false;
         pushnumber(L,hud_down.x); pushnumber(L,hud_down.y);
+        if (!hud_released) return 2;
+        hud_released=false;
         pushnumber(L,hud_up.x); pushnumber(L,hud_up.y);
         return 4;
     }
@@ -557,7 +574,8 @@ static void set_input_key(int key, bool down) {
     if (down) key_pending_down[key] = true; else key_pending_up[key] = true;
 }
 static void reset_input_keys(void) {
-    hud_buttons=hud_pressed=hud_released=false;
+    hud_buttons=hud_pressed=hud_released=hud_probe=hud_drag=false;
+    hud_dx=hud_dy=0;
     ui_left_held=false;
     capture_ready_frame=-1;
     // Preserve release edges, but never replay a press or a wheel delta after focus loss.
@@ -671,7 +689,7 @@ static int mouse_axis_name(void *string) {
 
 static float mouse_axis_value(int axis) {
     mouse_sample_frame();
-    if (axis <= 2 && capture_feature_enabled && !capture_active) return 0;
+    if (axis <= 2 && capture_feature_enabled && !capture_active && !hud_buttons) return 0;
     float value = (float)(axis == 1 ? mouse_frame_x : axis == 2 ? mouse_frame_y : mouse_frame_wy * wheel_sensitivity);
     return value;
 }
@@ -681,7 +699,7 @@ static float read_axis(void *name, float (*fallback)(void *)) {
     if (panel_keyboard_blocked && axis!=3) return 0;
     if (axis && axis<=2 && warp_motion_suppressed()) return 0;
     if (axis && axis<=2 && capture_feature_enabled) {
-        if (capture_active) return mouse_axis_value(axis);
+        if (capture_active || hud_buttons) return mouse_axis_value(axis);
         /* Free-pointer motion is UI input; only a held-button drag owns
          * camera axes. Do not leave idle UI movement in the game's axes. */
         if (!ui_left_held) return 0;
@@ -841,6 +859,15 @@ static int mouse_dimensions(lua_State *L) {
     return 0;
 }
 
+static void accumulate_mouse_delta(id event, double *x, double *y) {
+    double dx=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaX"));
+    double dy=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaY"));
+    if (isfinite(dx) && isfinite(dy)) {
+        *x+=dx*0.1*mouse_sensitivity;
+        *y-=dy*0.1*mouse_sensitivity;
+    }
+}
+
 static bool install_mouse_bridge(void) {
     if (mouse_bridge_active) return true;
     if (!unity_slide || !pthread_main_np()) return false;
@@ -888,19 +915,34 @@ static bool install_mouse_bridge(void) {
             && window_point(window,event,&hud_down) && hud_down.x>=0 && hud_down.x<=1
             && hud_down.y>=0 && hud_down.y<=1) {
             hud_pressed=ui_left_held=true;
-            hud_cancelled=hud_released=false;
+            hud_cancelled=hud_released=hud_drag=false;
+            hud_probe=true;
+            hud_dx=hud_dy=0;
             return nil;
         }
         if (hud_pressed && (type==6 || type==2)) {
             if (type==6) {
                 CGPoint p;
-                if (!window_point(window,event,&p) ||
-                    hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
+                if (!hud_buttons || !focused || window!=native_focused_window() || !window_point(window,event,&p)) {
                     hud_cancelled=true;
+                    hud_probe=hud_drag=false;
+                    hud_dx=hud_dy=0;
+                    return nil;
+                }
+                mouse_window_x=p.x*mouse_screen_width;
+                mouse_window_y=p.y*mouse_screen_height;
+                mouse_position_valid=true;
+                if (hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
+                    hud_cancelled=true;
+                if (hud_probe) accumulate_mouse_delta(event,&hud_dx,&hud_dy);
+                else if (hud_drag) accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y);
             } else {
                 hud_pressed=ui_left_held=false;
-                hud_released=!hud_cancelled && hud_buttons && focused && window==native_focused_window()
+                bool valid_release=hud_buttons && focused && window==native_focused_window()
                     && window_point(window,event,&hud_up);
+                hud_released=valid_release && !hud_cancelled && !hud_drag;
+                if (!valid_release) hud_probe=false;
+                hud_drag=false;
             }
             return nil;
         }
@@ -955,11 +997,7 @@ static bool install_mouse_bridge(void) {
         }
         // During capture Unity reads the center. Only relative motion is needed.
         if (motion && capture_active) {
-            double x = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaX"));
-            double y = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaY"));
-            if (isfinite(x) && isfinite(y)) {
-                mouse_pending_x += x * 0.1 * mouse_sensitivity; mouse_pending_y -= y * 0.1 * mouse_sensitivity;
-            }
+            accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y);
             return nil;
         }
         if (pointer_event) {
