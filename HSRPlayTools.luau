@@ -930,16 +930,7 @@ local function clickHUD(current,x,y,u,v)
         return handler and handler.gameObject
     end
     local button=target(x,y)
-    if not button then
-        local hit=hits.Count>0 and hits[0].gameObject
-        if not hit or not (hit:GetComponentInParent(typeof(UE.UI.Selectable))
-            or hit:GetComponentInParent(typeof(UE.UI.ScrollRect))
-            or hit:GetComponentInParent(typeof(UE.EventSystems.IDragHandler))) then
-            __HSRMouseCapture(-19)
-        end
-        return
-    end
-    if not u or button:Equals(nil) then return end
+    if not button or button:Equals(nil) then return end
     event.pressPosition=event.position
     event.pointerPressRaycast=event.pointerCurrentRaycast
     if target(u,v)~=button then return end
@@ -1090,8 +1081,9 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
             local sameHUD=state.hudPage==page
             state.hudPage=worldInput and page or nil
             if x and sameHUD then
+                __HSRMouseCapture(-19)
                 clickHUD(current,x,y,u,v)
-                if u then return end
+                return
             end
             local sceneMouseMode = worldInput and (state.playtoolsAltPage==page or cursor.UseCursorMode==false)
             local alt = __HSRMouseCapture(sceneMouseMode and -6 or -5)==1
@@ -1368,6 +1360,17 @@ if type(rawget(_G,"__HSRNativeInputFrame"))~="function" then
                             end
                         end
                     end
+                end
+                if target and state.hudPage==page then
+                    local cache=state.hoverCache
+                    if cache.hudControl==nil then
+                        -- Let native drag surfaces keep the full mouse gesture.
+                        local button=target:GetComponentInParent(typeof(UE.UI.Button))
+                        local click=button or target:GetComponentInParent(typeof(UE.EventSystems.IPointerClickHandler))
+                        cache.hudControl=click and click.isActiveAndEnabled and
+                            (button~=nil or not target:GetComponentInParent(typeof(UE.EventSystems.IDragHandler))) or false
+                    end
+                    if cache.hudControl then __HSRMouseCapture(-19) end
                 end
                 if not target then state.hoverCache=nil end
                 -- Dispatch the first exit even when capture just hid the cursor.

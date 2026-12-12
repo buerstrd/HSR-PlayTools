@@ -180,14 +180,7 @@ static int mouse_frame = -1;
 static bool ui_left_held;
 static bool hud_buttons, hud_pressed, hud_released, hud_cancelled;
 static CGPoint hud_down, hud_up;
-static bool hud_probe, hud_drag;
-static double hud_dx,hud_dy;
-
-static void flush_hud_drag(void) {
-    mouse_pending_x+=hud_dx;
-    mouse_pending_y+=hud_dy;
-    hud_dx=hud_dy=0;
-}
+static bool hud_hover;
 static int capture_ready_frame=-1;
 static bool (*original_cursor_visible)(void);
 static int (*original_cursor_lock)(void);
@@ -436,26 +429,23 @@ static void install_cursor_capture(void) {
 static int mouse_capture(lua_State *L) {
     int valid = 0;
     double requested = tonumberx(L, 1, &valid);
-    // Only a press that started outside the HUD can drive the camera axes.
-    if (valid && requested==-19 && hud_buttons && !capture_active) {
-        hud_drag=hud_pressed;
-        flush_hud_drag();
+    // Hover is resolved before mouseDown so ordinary drags go straight
+    // through AppKit without replaying or rescaling the first movement.
+    if (valid && requested==-19) {
+        hud_hover=hud_buttons;
         return 0;
     }
     if (valid && (requested==-17 || requested==-18)) {
         hud_buttons=requested==-17;
+        hud_hover=false;
         if (!hud_buttons) {
             if (hud_pressed) hud_cancelled=true;
-            hud_probe=hud_drag=hud_released=false;
-            hud_dx=hud_dy=0;
+            hud_released=false;
             return 0;
         }
-        if (!hud_probe && !hud_released) return 0;
-        if (!hud_probe) hud_dx=hud_dy=0;
-        hud_probe=false;
-        pushnumber(L,hud_down.x); pushnumber(L,hud_down.y);
-        if (!hud_released) return 2;
+        if (!hud_released) return 0;
         hud_released=false;
+        pushnumber(L,hud_down.x); pushnumber(L,hud_down.y);
         pushnumber(L,hud_up.x); pushnumber(L,hud_up.y);
         return 4;
     }
@@ -574,8 +564,7 @@ static void set_input_key(int key, bool down) {
     if (down) key_pending_down[key] = true; else key_pending_up[key] = true;
 }
 static void reset_input_keys(void) {
-    hud_buttons=hud_pressed=hud_released=hud_probe=hud_drag=false;
-    hud_dx=hud_dy=0;
+    hud_buttons=hud_pressed=hud_released=hud_hover=false;
     ui_left_held=false;
     capture_ready_frame=-1;
     // Preserve release edges, but never replay a press or a wheel delta after focus loss.
@@ -633,7 +622,7 @@ static bool read_key(int key, int kind, bool (*fallback)(int)) {
 }
 
 static bool read_button(int key, int kind, bool (*fallback)(int)) {
-    if (key==0 && (hud_pressed || (hud_buttons && !capture_active))) return false;
+    if (key==0 && hud_pressed) return false;
     if (key == 1) return input_value(324, kind);
     if (scene_mouse_passthrough && !capture_active) return native_app_focused() && fallback(key);
     return key >= 0 && key <= 2 ? input_value(323 + key, kind) : fallback(key);
@@ -689,7 +678,7 @@ static int mouse_axis_name(void *string) {
 
 static float mouse_axis_value(int axis) {
     mouse_sample_frame();
-    if (axis <= 2 && capture_feature_enabled && !capture_active && !hud_buttons) return 0;
+    if (axis <= 2 && capture_feature_enabled && !capture_active) return 0;
     float value = (float)(axis == 1 ? mouse_frame_x : axis == 2 ? mouse_frame_y : mouse_frame_wy * wheel_sensitivity);
     return value;
 }
@@ -700,15 +689,9 @@ static float read_axis(void *name, float (*fallback)(void *)) {
     if (axis && axis<=2 && warp_motion_suppressed()) return 0;
     if (axis && axis<=2 && capture_feature_enabled) {
         if (capture_active) return mouse_axis_value(axis);
-        if (hud_buttons) {
-            // Prefer Unity's original drag scale. A quick drag may finish
-            // before the HUD hit test, leaving only the buffered motion.
-            float native=hud_drag ? fallback(name) : 0;
-            return fabsf(native)<0.00001f ? mouse_axis_value(axis) : native;
-        }
         /* Free-pointer motion is UI input; only a held-button drag owns
          * camera axes. Do not leave idle UI movement in the game's axes. */
-        if (!ui_left_held) return 0;
+        if (!ui_left_held || hud_pressed) return 0;
     }
     float original = fallback(name);
     return axis && fabsf(original) < 0.00001f ? mouse_axis_value(axis) : original;
@@ -865,15 +848,6 @@ static int mouse_dimensions(lua_State *L) {
     return 0;
 }
 
-static void accumulate_mouse_delta(id event, double *x, double *y, double sensitivity) {
-    double dx=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaX"));
-    double dy=((double (*)(id,SEL))objc_msgSend)(event,sel_registerName("deltaY"));
-    if (isfinite(dx) && isfinite(dy)) {
-        *x+=dx*0.1*sensitivity;
-        *y-=dy*0.1*sensitivity;
-    }
-}
-
 static bool install_mouse_bridge(void) {
     if (mouse_bridge_active) return true;
     if (!unity_slide || !pthread_main_np()) return false;
@@ -917,42 +891,23 @@ static bool install_mouse_bridge(void) {
         if (panel_keyboard_blocked && type==12) return nil;
         bool focused = native_app_focused();
         // A free-cursor HUD click must never also become a PlayCover touch.
-        if (type==1 && hud_buttons && !capture_active && focused && window==native_focused_window()
+        if (type==1 && hud_hover && !capture_active && focused && window==native_focused_window()
             && window_point(window,event,&hud_down) && hud_down.x>=0 && hud_down.x<=1
             && hud_down.y>=0 && hud_down.y<=1) {
             hud_pressed=ui_left_held=true;
-            hud_cancelled=hud_released=hud_drag=false;
-            hud_probe=true;
-            hud_dx=hud_dy=0;
+            hud_cancelled=hud_released=false;
             return nil;
         }
         if (hud_pressed && (type==6 || type==2)) {
             if (type==6) {
                 CGPoint p;
-                if (!hud_buttons || !focused || window!=native_focused_window() || !window_point(window,event,&p)) {
+                if (!window_point(window,event,&p) ||
+                    hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
                     hud_cancelled=true;
-                    hud_probe=hud_drag=false;
-                    hud_dx=hud_dy=0;
-                    return nil;
-                }
-                mouse_window_x=p.x*mouse_screen_width;
-                mouse_window_y=p.y*mouse_screen_height;
-                mouse_position_valid=true;
-                if (hypot((p.x-hud_down.x)*mouse_screen_width,(p.y-hud_down.y)*mouse_screen_height)>20)
-                    hud_cancelled=true;
-                if (hud_probe) accumulate_mouse_delta(event,&hud_dx,&hud_dy,1.0);
-                else if (hud_drag) {
-                    accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y,1.0);
-                    // Forward motion only. The button edges stay out of gameplay.
-                    return event;
-                }
             } else {
                 hud_pressed=ui_left_held=false;
-                bool valid_release=hud_buttons && focused && window==native_focused_window()
+                hud_released=!hud_cancelled && hud_buttons && focused && window==native_focused_window()
                     && window_point(window,event,&hud_up);
-                hud_released=valid_release && !hud_cancelled && !hud_drag;
-                if (!valid_release) hud_probe=false;
-                hud_drag=false;
             }
             return nil;
         }
@@ -1007,7 +962,11 @@ static bool install_mouse_bridge(void) {
         }
         // During capture Unity reads the center. Only relative motion is needed.
         if (motion && capture_active) {
-            accumulate_mouse_delta(event,&mouse_pending_x,&mouse_pending_y,mouse_sensitivity);
+            double x = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaX"));
+            double y = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaY"));
+            if (isfinite(x) && isfinite(y)) {
+                mouse_pending_x += x * 0.1 * mouse_sensitivity; mouse_pending_y -= y * 0.1 * mouse_sensitivity;
+            }
             return nil;
         }
         if (pointer_event) {
