@@ -21,7 +21,7 @@ typedef int (*PCall)(lua_State *, int, int, int);
 static PCall original_pcall;
 static _Thread_local bool entering;
 static bool script_initialized;
-static time_t last_init_failure;
+static double capture_retry_at;
 static double initialization_not_before;
 static char *startup_bytecode;
 static size_t startup_bytecode_size;
@@ -42,9 +42,57 @@ static int (*luatype)(lua_State *, int);
 static const char *(*luatypename)(lua_State *, int);
 static int last_ui_input_frame = -1;
 static uintptr_t unity_slide;
-typedef struct { int id, mode; double x, y, factor; } ScaleBaseline;
-static ScaleBaseline baselines[4096];
-static size_t baseline_count;
+typedef struct ScaleBaseline {
+    int id, mode;
+    double x, y, factor;
+    bool live;
+    struct ScaleBaseline *next;
+} ScaleBaseline;
+enum { SCALE_BITS = 9, SCALE_BUCKETS = 1 << SCALE_BITS };
+static ScaleBaseline *baselines[SCALE_BUCKETS];
+static size_t new_baselines;
+
+static ScaleBaseline **scale_bucket(int id) {
+    return &baselines[((uint32_t)id * 2654435761u) >> (32 - SCALE_BITS)];
+}
+
+/* Only sweep after a full snapshot, including inactive scalers. An interrupted
+ * pass leaves all originals intact until the next complete snapshot. */
+static int scale_sweep(lua_State *L) {
+    int valid=0;
+    double value=tonumberx(L,1,&valid);
+    if (valid) {
+        if (!(value >= INT32_MIN && value <= INT32_MAX)) return 0;
+        int id=(int)value;
+        for (ScaleBaseline *b=*scale_bucket(id); b; b=b->next)
+            if (b->id==id) b->live=true;
+        return 0;
+    }
+    size_t length=0;
+    const char *action=tolstring(L,1,&length);
+    if (!action) return 0;
+    if (length==5 && !memcmp(action,"begin",5)) {
+        bool due = new_baselines >= 256;
+        if (due) {
+            for (size_t i=0; i<SCALE_BUCKETS; ++i)
+                for (ScaleBaseline *b=baselines[i]; b; b=b->next) b->live=false;
+        }
+        pushnumber(L, due ? 1 : 0);
+        return 1;
+    }
+    if (length==6 && !memcmp(action,"commit",6)) {
+        for (size_t i=0; i<SCALE_BUCKETS; ++i) {
+            ScaleBaseline **link=&baselines[i];
+            while (*link) {
+                ScaleBaseline *b=*link;
+                if (b->live) link=&b->next;
+                else { *link=b->next; free(b); }
+            }
+        }
+        new_baselines=0;
+    }
+    return 0;
+}
 
 static int display_version(lua_State *L) {
     pushstring(L, HSR_DISPLAY_VERSION);
@@ -60,13 +108,15 @@ static int scale_baseline(lua_State *L) {
         if (!valid) return 0;
     }
     int id = (int)input[0], mode = (int)input[1];
-    ScaleBaseline *found = NULL;
-    for (size_t i = 0; i < baseline_count; ++i)
-        if (baselines[i].id == id && baselines[i].mode == mode) { found = &baselines[i]; break; }
+    ScaleBaseline **bucket=scale_bucket(id);
+    ScaleBaseline *found=*bucket;
+    while (found && (found->id!=id || found->mode!=mode)) found=found->next;
     if (!found) {
-        if (baseline_count >= 4096) return 0;
-        found = &baselines[baseline_count++];
-        *found = (ScaleBaseline){id, mode, input[2], input[3], input[4]};
+        found=malloc(sizeof(*found));
+        if (!found) return 0;
+        *found=(ScaleBaseline){id, mode, input[2], input[3], input[4], true, *bucket};
+        *bucket=found;
+        ++new_baselines;
     }
     pushnumber(L, found->x); pushnumber(L, found->y); pushnumber(L, found->factor);
     return 3;
@@ -144,6 +194,7 @@ static HSRQuaternion gyro_pointer_tilt;
 static void (*original_scroll_delta)(HSRFloat2 *);
 
 /* Focus-scoped macOS relative mouse capture for the iOS native PC controls. */
+static void set_input_key(int key, bool down);
 static void reset_input_keys(void);
 static void clear_panel_keys(void);
 static bool panel_keyboard_blocked, panel_escape_pending, panel_escape_held;
@@ -154,10 +205,14 @@ static bool capture_waits_for_alt=true;
 static bool initial_world_capture_used;
 static id game_system_cursor;
 static bool system_cursor_enabled;
+static uintptr_t motion_window;
 static double warp_motion_until;
 static bool mouse_rebase_pending;
 static bool warp_motion_suppressed(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9 < warp_motion_until;
+    if (!warp_motion_until) return false;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9 < warp_motion_until) return true;
+    warp_motion_until = 0;
+    return false;
 }
 static void show_system_cursor(void) {
     if (!system_cursor_enabled) return;
@@ -226,13 +281,26 @@ static id native_focused_window(void) {
 
 static bool native_app_focused(void) { return native_focused_window() != nil; }
 
+/* Reuse focus for Unity key polling only. AppKit events and capture still
+ * query live state, including while Unity is paused. */
+static int key_focus_frame = -1;
+static bool key_focus_value;
+static bool key_input_focused(int frame) {
+    if (frame < 0 || !capture_api_ready) return native_app_focused();
+    if (frame != key_focus_frame) {
+        key_focus_value = native_app_focused();
+        key_focus_frame = frame;
+    }
+    return key_focus_value;
+}
+
 static int window_focused(lua_State *L) {
     pushnumber(L, native_app_focused() ? 1 : 0);
     return 1;
 }
 
-static bool native_alt_released(void) {
-    bool held = native_alt_held(), focused = native_app_focused();
+static bool sample_alt_release(bool focused) {
+    bool held = native_alt_held();
     if (panel_keyboard_blocked) { alt_physical_previous=held; return true; }
     if (!focused) capture_waits_for_alt = true;
     if (capture_waits_for_alt) {
@@ -244,6 +312,10 @@ static bool native_alt_released(void) {
         return false;
     }
     return alt_release_state(held,focused,!scene_mouse_passthrough);
+}
+
+static bool native_alt_released(void) {
+    return sample_alt_release(native_app_focused());
 }
 
 static void center_mouse_cursor(void) {
@@ -273,15 +345,19 @@ static void release_mouse_capture(void) {
     if (associate_mouse_cursor) associate_mouse_cursor(true);
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSCursor"), sel_registerName("unhide"));
     capture_active = false;
+    set_input_key(325,false);
     mouse_pending_x = mouse_pending_y = mouse_frame_x = mouse_frame_y = 0;
 }
 
-static void update_mouse_capture(void) {
-    bool focused = native_app_focused();
-    bool alt = native_alt_released();
+static bool capture_available(void) {
+    return capture_api_ready && (!capture_retry_at ||
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9 >= capture_retry_at);
+}
+
+static void update_mouse_capture(bool focused, bool alt) {
     bool engage = capture_requested && !scene_mouse_passthrough && focused && !alt;
     if (!engage) { capture_ready_frame=-1; release_mouse_capture(); return; }
-    if (capture_active || !capture_api_ready) return;
+    if (capture_active || !capture_available()) return;
     /* Allow the UI release/touch-end to finish before recentering. */
     if (ui_left_held) { capture_ready_frame=-1; return; }
     int frame=unity_frame_count ? unity_frame_count() : -1;
@@ -291,10 +367,11 @@ static void update_mouse_capture(void) {
     center_mouse_cursor();
     int result = associate_mouse_cursor(false);
     if (result != 0) {
-        capture_api_ready = false;
+        capture_retry_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9 + 2.0;
         return;
     }
     ((void (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSCursor"), sel_registerName("hide"));
+    capture_retry_at = 0;
     capture_active = true;
     mouse_pending_x = mouse_pending_y = mouse_frame_x = mouse_frame_y = 0;
 }
@@ -316,8 +393,11 @@ static void install_cursor_capture(void) {
         (id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend;
     void (^release_on_focus_loss)(id) = ^(id notification) {
         (void)notification;
+        key_focus_frame = -1;
+        motion_window = 0;
         show_system_cursor();
         reset_input_keys();
+        panel_escape_held=panel_escape_pending=false;
         capture_waits_for_alt = true;
         alt_physical_previous = native_alt_held();
         capture_requested = false;
@@ -330,6 +410,15 @@ static void install_cursor_capture(void) {
                  nil, nil, release_on_focus_loss);
     add_observer(center, observe, capture_notification_name("NSApplicationWillTerminateNotification"),
                  nil, nil, release_on_focus_loss);
+    void (^invalidate_focus)(id) = ^(id notification) {
+        (void)notification;
+        key_focus_frame = -1;
+        motion_window = 0;
+    };
+    add_observer(center, observe, capture_notification_name("NSApplicationDidBecomeActiveNotification"),
+                 nil, nil, invalidate_focus);
+    add_observer(center, observe, capture_notification_name("NSWindowDidBecomeKeyNotification"),
+                 nil, nil, invalidate_focus);
     atexit(release_mouse_capture);
     capture_api_ready = true;
 }
@@ -380,15 +469,18 @@ static int mouse_capture(lua_State *L) {
         scene_mouse_passthrough=true;
         alt_physical_previous=native_alt_held();
         reset_input_keys();
-        mouse_pending_x=mouse_pending_y=mouse_frame_x=mouse_frame_y=0;
-        mouse_pending_wx=mouse_pending_wy=mouse_frame_wx=mouse_frame_wy=0;
         release_mouse_capture();
         show_system_cursor();
     }
-    if (valid && requested==-9) { pushnumber(L,warp_motion_suppressed()?1:0); return 1; }
+    if (valid && requested==-9) {
+        pushnumber(L,warp_motion_suppressed()?1:0);
+        pushnumber(L,!capture_active && !ui_left_held && capture_available() ? 1 : 0);
+        return 2;
+    }
     if (valid && (requested==-7 || requested==-8)) {
         if (requested==-7 && native_app_focused()) { system_cursor_enabled=true;apply_game_cursor(); }
         else show_system_cursor();
+        return 0;
     }
     if (valid && (requested == -2 || requested == -3)) {
         bool toggle=requested == -2;
@@ -409,9 +501,13 @@ static int mouse_capture(lua_State *L) {
     if (valid && (requested == 0 || requested == 1)) {
         capture_feature_enabled = true;
         capture_requested = requested == 1;
-        update_mouse_capture();
+        bool focused = native_app_focused();
+        bool alt = sample_alt_release(focused);
+        update_mouse_capture(focused, alt);
+        pushnumber(L, alt ? 1 : 0);
+    } else {
+        pushnumber(L, native_alt_released() ? 1 : 0);
     }
-    pushnumber(L, native_alt_released() ? 1 : 0);
     pushnumber(L, capture_active ? 1 : 0);
     return 2;
 }
@@ -447,7 +543,15 @@ static void set_input_key(int key, bool down) {
 static void reset_input_keys(void) {
     ui_left_held=false;
     capture_ready_frame=-1;
+    // Preserve release edges, but never replay a press or a wheel delta after focus loss.
+    memset(key_pending_down,0,sizeof(key_pending_down));
+    memset(key_down_frame,0,sizeof(key_down_frame));
     for (int i=1;i<512;i++) set_input_key(i, false);
+    mouse_pending_x=mouse_pending_y=mouse_frame_x=mouse_frame_y=0;
+    mouse_pending_wx=mouse_pending_wy=mouse_frame_wx=mouse_frame_wy=0;
+    mouse_rebase_pending=false;
+    warp_motion_until=0;
+    mouse_position_valid=false;
 }
 static void clear_panel_keys(void) {
     memset(key_held,0,323*sizeof(*key_held));
@@ -465,13 +569,20 @@ static void sample_key_edges(void) {
     memset(key_pending_down,0,sizeof(key_pending_down));
     memset(key_pending_up,0,sizeof(key_pending_up));
 }
+static bool managed_keys[512];
+static void initialize_managed_keys(void) {
+    for (unsigned short i=0; i<128; i++) {
+        int key = mac_key_to_unity(i);
+        if (key > 0 && key < 512) managed_keys[key] = true;
+    }
+    managed_keys[323] = managed_keys[324] = managed_keys[325] = true;
+}
 static bool managed_key(int key) {
-    for (unsigned short i=0;i<128;i++) if (mac_key_to_unity(i)==key && key) return true;
-    return key==323 || key==324 || key==325;
+    return key > 0 && key < 512 && managed_keys[key];
 }
 static bool input_value(int key, int kind) {
     sample_key_edges();
-    if (!native_app_focused()) return false;
+    if (!key_input_focused(key_sample_frame)) return false;
     /* Right-button actions remain available in UI and minigames without capture. */
     if ((key==323 || key==325) && (!capture_active || native_alt_released())) return false;
     if (key<=0 || key>=512) return false;
@@ -481,24 +592,24 @@ static bool input_value(int key, int kind) {
     }
     return kind==0 ? key_held[key] : kind==1 ? key_down_frame[key] : key_up_frame[key];
 }
-static bool native_key_held(int key) { if (panel_keyboard_blocked && (key<323 || key>325)) return false; return managed_key(key) ? input_value(key,0) : original_key_held(key); }
-static bool native_key_down(int key) { if (panel_keyboard_blocked && (key<323 || key>325)) return false; return managed_key(key) ? input_value(key,1) : original_key_down(key); }
-static bool native_key_up(int key) { if (panel_keyboard_blocked && (key<323 || key>325)) return false; return managed_key(key) ? input_value(key,2) : original_key_up(key); }
-static bool native_button_held(int key) {
-    if (key == 1) return input_value(324,0);
-    if (scene_mouse_passthrough && !capture_active) return native_app_focused() && original_button_held(key);
-    return key>=0 && key<=2 ? input_value(323+key,0) : original_button_held(key);
+static bool read_key(int key, int kind, bool (*fallback)(int)) {
+    if (panel_keyboard_blocked && (key < 323 || key > 325)) return false;
+    return managed_key(key) ? input_value(key, kind) : fallback(key);
 }
-static bool native_button_down(int key) {
-    if (key == 1) return input_value(324,1);
-    if (scene_mouse_passthrough && !capture_active) return native_app_focused() && original_button_down(key);
-    return key>=0 && key<=2 ? input_value(323+key,1) : original_button_down(key);
+
+static bool read_button(int key, int kind, bool (*fallback)(int)) {
+    if (key == 1) return input_value(324, kind);
+    if (scene_mouse_passthrough && !capture_active) return native_app_focused() && fallback(key);
+    return key >= 0 && key <= 2 ? input_value(323 + key, kind) : fallback(key);
 }
-static bool native_button_up(int key) {
-    if (key == 1) return input_value(324,2);
-    if (scene_mouse_passthrough && !capture_active) return native_app_focused() && original_button_up(key);
-    return key>=0 && key<=2 ? input_value(323+key,2) : original_button_up(key);
-}
+
+static bool native_key_held(int key) { return read_key(key, 0, original_key_held); }
+static bool native_key_down(int key) { return read_key(key, 1, original_key_down); }
+static bool native_key_up(int key) { return read_key(key, 2, original_key_up); }
+static bool native_button_held(int key) { return read_button(key, 0, original_button_held); }
+static bool native_button_down(int key) { return read_button(key, 1, original_button_down); }
+static bool native_button_up(int key) { return read_button(key, 2, original_button_up); }
+
 static int sensitivity_setting(lua_State *L) {
     int valid=0; double value=tonumberx(L,1,&valid);
     if (valid && isfinite(value) && value>=0.25 && value<=5.0) mouse_sensitivity=value;
@@ -547,7 +658,7 @@ static float mouse_axis_value(int axis) {
     return value;
 }
 
-static float native_axis_raw(void *name) {
+static float read_axis(void *name, float (*fallback)(void *)) {
     int axis = mouse_axis_name(name);
     if (panel_keyboard_blocked && axis!=3) return 0;
     if (axis && axis<=2 && warp_motion_suppressed()) return 0;
@@ -557,23 +668,12 @@ static float native_axis_raw(void *name) {
          * camera axes. Do not leave idle UI movement in the game's axes. */
         if (!ui_left_held) return 0;
     }
-    float original = original_axis_raw(name);
+    float original = fallback(name);
     return axis && fabsf(original) < 0.00001f ? mouse_axis_value(axis) : original;
 }
 
-static float native_axis(void *name) {
-    int axis = mouse_axis_name(name);
-    if (panel_keyboard_blocked && axis!=3) return 0;
-    if (axis && axis<=2 && warp_motion_suppressed()) return 0;
-    if (axis && axis<=2 && capture_feature_enabled) {
-        if (capture_active) return mouse_axis_value(axis);
-        /* Free-pointer motion is UI input; only a held-button drag owns
-         * camera axes. Do not leave idle UI movement in the game's axes. */
-        if (!ui_left_held) return 0;
-    }
-    float original = original_axis(name);
-    return axis && fabsf(original) < 0.00001f ? mouse_axis_value(axis) : original;
-}
+static float native_axis_raw(void *name) { return read_axis(name, original_axis_raw); }
+static float native_axis(void *name) { return read_axis(name, original_axis); }
 
 static bool native_mouse_present(void) { return true; }
 static bool native_cursor_visible(void) {
@@ -623,13 +723,13 @@ static void native_gyro_attitude(int index, HSRQuaternion *out) {
     };
 }
 
-static void sample_gyro_pointer(void) {
+static bool pointer_in_window(CGPoint *position) {
     id window = native_focused_window();
-    if (!window) return;
+    if (!window) return false;
     id view = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("contentView"));
-    if (!view) return;
+    if (!view) return false;
     CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds"));
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return false;
 
     // AppKit can stop sending mouse-moved events as the pointer leaves.
     CGPoint point = ((CGPoint (*)(id, SEL))objc_msgSend)
@@ -638,6 +738,15 @@ static void sample_gyro_pointer(void) {
         (view, sel_registerName("convertPoint:fromView:"), point, nil);
     double x = (point.x - bounds.origin.x) / bounds.size.width;
     double y = (point.y - bounds.origin.y) / bounds.size.height;
+    if (!isfinite(x) || !isfinite(y)) return false;
+    *position=(CGPoint){x,y};
+    return true;
+}
+
+static void sample_gyro_pointer(void) {
+    CGPoint point;
+    if (!pointer_in_window(&point)) return;
+    double x=point.x, y=point.y;
     bool inside = x >= 0 && x <= 1 && y >= 0 && y <= 1;
 
     if (inside) {
@@ -668,7 +777,9 @@ static int set_gyro_pointer(lua_State *L) {
     }
     gyro_pointer_active = active;
     if (active && !capture_active && !panel_keyboard_blocked && !warp_motion_suppressed()) {
+        CGPoint previous = gyro_pointer_position;
         sample_gyro_pointer();
+        if (previous.x == gyro_pointer_position.x && previous.y == gyro_pointer_position.y) return 0;
         double x = 2 * gyro_pointer_position.x - 1;
         double y = 2 * gyro_pointer_position.y - 1;
         double length = hypot(x, y);
@@ -685,44 +796,6 @@ static int set_gyro_pointer(lua_State *L) {
     return 0;
 }
 
-typedef struct HSRGyroDecision {
-    struct HSRGyroDecision *next;
-    size_t source_length;
-    int decision;
-    char source[];
-} HSRGyroDecision;
-
-/* Remembers decisions across Lua reloads for the life of this game process. */
-static HSRGyroDecision *gyro_decisions;
-
-static int gyro_decision(lua_State *L) {
-    size_t length = 0;
-    const char *source = tolstring(L, 1, &length);
-    if (!source || !length) return 0;
-
-    HSRGyroDecision *entry = gyro_decisions;
-    while (entry && (entry->source_length != length || memcmp(entry->source, source, length) != 0)) {
-        entry = entry->next;
-    }
-
-    int valid = 0;
-    double requested = tonumberx(L, 2, &valid);
-    if (valid && (requested == 1 || requested == -1)) {
-        if (!entry && length <= SIZE_MAX - sizeof(*entry)) {
-            entry = malloc(sizeof(*entry) + length);
-            if (entry) {
-                entry->source_length = length;
-                memcpy(entry->source, source, length);
-                entry->next = gyro_decisions;
-                gyro_decisions = entry;
-            }
-        }
-        if (entry) entry->decision = (int)requested;
-    }
-    pushnumber(L, entry ? entry->decision : 0);
-    return 1;
-}
-
 static void native_scroll_delta(HSRFloat2 *out) {
     original_scroll_delta(out);
     mouse_sample_frame();
@@ -737,6 +810,13 @@ static int mouse_dimensions(lua_State *L) {
     double height = tonumberx(L, 2, &valid);
     if (!valid || height < 100 || height > 20000) return 0;
     mouse_screen_width = width; mouse_screen_height = height;
+    // A resize need not generate a mouse event. Sample in the new view coordinates.
+    CGPoint position={0.5,0.5};
+    mouse_position_valid=capture_active || pointer_in_window(&position);
+    if (mouse_position_valid) {
+        mouse_window_x=position.x*width;
+        mouse_window_y=position.y*height;
+    }
     return 0;
 }
 
@@ -746,6 +826,7 @@ static bool install_mouse_bridge(void) {
     uintptr_t table = unity_slide + 0x1656d2b0;
     Class events = objc_getClass("NSEvent");
     if (!events) return false;
+    initialize_managed_keys();
     const uint64_t mask = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4)
                         | (1ULL << 5) | (1ULL << 6) | (1ULL << 7) | (1ULL << 22)
                         | (1ULL << 10) | (1ULL << 11) | (1ULL << 12) | (1ULL << 25) | (1ULL << 26) | (1ULL << 27);
@@ -754,24 +835,22 @@ static bool install_mouse_bridge(void) {
         id window = ((id (*)(id, SEL))objc_msgSend)(event, sel_registerName("window"));
         /* Consume recenter movement before UIKit/PlayCover can turn it into
          * mouse or touch input. Button releases still pass through normally. */
-        if ((type==5 || type==6 || type==7 || type==27) && warp_motion_suppressed()) {
+        bool motion = type==5 || type==6 || type==7 || type==27;
+        if (motion && warp_motion_suppressed()) {
             mouse_pending_x=mouse_pending_y=mouse_frame_x=mouse_frame_y=0;
             return nil;
         }
         /* A warp can leave the first physical event's relative delta based
          * on the old location even after the timed suppression has elapsed. */
-        if ((type==5 || type==6 || type==7 || type==27) && mouse_rebase_pending) {
+        if (motion && mouse_rebase_pending) {
             mouse_rebase_pending=false;
             mouse_pending_x=mouse_pending_y=mouse_frame_x=mouse_frame_y=0;
             return nil;
         }
-        if (type==2) ui_left_held=false;
-        if (window && native_app_focused()) {
-            if (type==1) { ui_left_press++; ui_left_held=true; }
-            if (type==2) { ui_left_release++; ui_left_held=false; }
-        }
-        if (type==10 || type==11) {
-            unsigned short key=((unsigned short (*)(id,SEL))objc_msgSend)(event,sel_registerName("keyCode"));
+        bool key_event = type==10 || type==11;
+        unsigned short key = 0;
+        if (key_event) {
+            key=((unsigned short (*)(id,SEL))objc_msgSend)(event,sel_registerName("keyCode"));
             if (key==53 && panel_escape_held) {
                 if (type==11) panel_escape_held=false;
                 return nil;
@@ -782,10 +861,16 @@ static bool install_mouse_bridge(void) {
             }
         }
         if (panel_keyboard_blocked && type==12) return nil;
-        if (type == 12 || type == 10 || type == 11) {
-            if (native_alt_released() || !native_app_focused()) release_mouse_capture();
+        bool focused = native_app_focused();
+        if (type==2) ui_left_held=false;
+        if ((type==1 || type==2) && window && focused) {
+            if (type==1) { ui_left_press++; ui_left_held=true; }
+            else ui_left_release++;
+        }
+        bool alt = sample_alt_release(focused);
+        if (type == 12 || key_event) {
+            if (alt || !focused) release_mouse_capture();
             if (type == 10) {
-                unsigned short key = ((unsigned short (*)(id, SEL))objc_msgSend)(event, sel_registerName("keyCode"));
                 if (key == 53) { /* Escape opens or dismisses the game menu. */
                     capture_requested = false;
                     capture_ready_frame = -1;
@@ -802,24 +887,40 @@ static bool install_mouse_bridge(void) {
                 }
             }
         }
-        if (type == 10 || type == 11) {
-            unsigned short mac = ((unsigned short (*)(id, SEL))objc_msgSend)(event, sel_registerName("keyCode"));
-            set_input_key(mac_key_to_unity(mac), type == 10);
-        } else if (type == 12) {
+        if (key_event) {
+            set_input_key(mac_key_to_unity(key), focused && type == 10);
+        } else if (type == 12 && focused) {
             unsigned long flags = ((unsigned long (*)(id, SEL))objc_msgSend)(event, sel_registerName("modifierFlags"));
             set_input_key(304,(flags & (1UL<<17))!=0);
             set_input_key(308,(flags & (1UL<<19))!=0);
             set_input_key(306,(flags & (1UL<<18))!=0);
         }
+        if ((type==25 || type==26) &&
+            ((long (*)(id,SEL))objc_msgSend)(event,sel_registerName("buttonNumber"))==2) {
+            set_input_key(325, type==25 && capture_active && !alt && focused);
+        }
         if (type>=1 && type<=4) {
             int code = type<=2 ? 323 : 324;
             bool down = type==1 || type==3;
-            bool eligible = code == 324 ? native_app_focused() : capture_active && !native_alt_released();
+            bool eligible = code == 324 ? focused : capture_active && !alt;
             set_input_key(code, down && eligible);
         }
-        if (native_alt_released()) set_input_key(323,false);
-        if (window && ((type >= 1 && type <= 7) || type == 22 || (type >= 25 && type <= 27))) {
+        if (alt) { set_input_key(323,false); set_input_key(325,false); }
+        bool pointer_event = window && ((type >= 1 && type <= 7) || type == 22 || (type >= 25 && type <= 27));
+        if (pointer_event && motion_window != (uintptr_t)window) {
             ((void (*)(id, SEL, bool))objc_msgSend)(window, sel_registerName("setAcceptsMouseMovedEvents:"), true);
+            motion_window = (uintptr_t)window;
+        }
+        // During capture Unity reads the center. Only relative motion is needed.
+        if (motion && capture_active) {
+            double x = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaX"));
+            double y = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaY"));
+            if (isfinite(x) && isfinite(y)) {
+                mouse_pending_x += x * 0.1 * mouse_sensitivity; mouse_pending_y -= y * 0.1 * mouse_sensitivity;
+            }
+            return nil;
+        }
+        if (pointer_event) {
             id view = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("contentView"));
             CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(view, sel_registerName("bounds"));
             CGPoint point = ((CGPoint (*)(id, SEL))objc_msgSend)(event, sel_registerName("locationInWindow"));
@@ -838,7 +939,7 @@ static bool install_mouse_bridge(void) {
                 }
             }
         }
-        if (type == 22) {
+        if (type == 22 && focused) {
             bool precise = ((bool (*)(id, SEL))objc_msgSend)(event, sel_registerName("hasPreciseScrollingDeltas"));
             double x = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("scrollingDeltaX"));
             double y = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("scrollingDeltaY"));
@@ -846,15 +947,6 @@ static bool install_mouse_bridge(void) {
                 double scale = precise ? 0.01 : 0.1;
                 mouse_pending_wx += x * scale; mouse_pending_wy += y * scale;
             }
-        } else if (type == 5 || type == 6 || type == 7 || type == 27) {
-            double x = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaX"));
-            double y = ((double (*)(id, SEL))objc_msgSend)(event, sel_registerName("deltaY"));
-            if (capture_active && !warp_motion_suppressed() && isfinite(x) && isfinite(y)) {
-                mouse_pending_x += x * 0.1 * mouse_sensitivity; mouse_pending_y -= y * 0.1 * mouse_sensitivity;
-            }
-            /* Captured motion has one owner: the relative-axis bridge above.
-             * Do not also let the platform translate it into a touch drag. */
-            if (capture_active) return nil;
         }
         return event;
     };
@@ -932,7 +1024,9 @@ static bool resolve_api(void) {
 }
 
 static void initialize_playtools(lua_State *L) {
-    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9 < initialization_not_before || !resolve_api()) return;
+    double now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
+    if (now < initialization_not_before) return;
+    if (!resolve_api()) { initialization_not_before=now+1; return; }
     if (script_initialized) {
         int top = gettop(L);
         getfield(L, -10002, "__HSRNativeInputFrame");
@@ -941,17 +1035,18 @@ static void initialize_playtools(lua_State *L) {
         if (present) { install_mouse_bridge(); return; }
         script_initialized = false;
     }
-    if (last_init_failure == time(NULL)) return;
     // Immutable embedded bytecode is shared by subsequent Lua environments.
     if (!startup_bytecode) {
         startup_bytecode = compile_source((const char *)embedded_lua, sizeof(embedded_lua)-1, NULL, &startup_bytecode_size);
-        if (!startup_bytecode) { last_init_failure = time(NULL); return; }
+        if (!startup_bytecode) { initialization_not_before=now+1; return; }
     }
     int before = gettop(L);
     pushclosure(L, display_version, "HSRVersion", 0, NULL);
     setglobal(L, "__HSRVersion");
     pushclosure(L, scale_baseline, "HSRScaleBaseline", 0, NULL);
     setglobal(L, "__HSRScaleBaseline");
+    pushclosure(L, scale_sweep, "HSRScaleSweep", 0, NULL);
+    setglobal(L, "__HSRScaleSweep");
     pushclosure(L, sensitivity_setting, "HSRSensitivity", 0, NULL);
     setglobal(L, "__HSRSensitivity");
     pushclosure(L, mouse_dimensions, "HSRMouseDimensions", 0, NULL);
@@ -960,8 +1055,6 @@ static void initialize_playtools(lua_State *L) {
     setglobal(L, "__HSRGyroPointer");
     pushclosure(L, window_focused, "HSRWindowFocused", 0, NULL);
     setglobal(L, "__HSRWindowFocused");
-    pushclosure(L, gyro_decision, "HSRGyroDecision", 0, NULL);
-    setglobal(L, "__HSRGyroDecision");
     pushclosure(L, mouse_capture, "HSRMouseCapture", 0, NULL);
     setglobal(L, "__HSRMouseCapture");
     pushclosure(L, system_cursor_image, "HSRCursorImage", 0, NULL);
@@ -971,14 +1064,19 @@ static void initialize_playtools(lua_State *L) {
     if (result == 0) {
         getfield(L, -10002, "__HSRNativeInputFrame");
         script_initialized = strcmp(luatypename(L, luatype(L, -1)), "function") == 0;
-        if (!script_initialized) last_init_failure = time(NULL);
-    } else last_init_failure = time(NULL);
+        if (!script_initialized) initialization_not_before=now+1;
+    } else initialization_not_before=now+1;
     settop(L, before);
     if (script_initialized) install_mouse_bridge();
 }
 
 static void process_native_input(lua_State *L) {
-    if (!ready || !mouse_bridge_active) return;
+    /* Skip repeated global lookups once this frame has been dispatched.
+     * Recheck the Lua environment on the next frame, including after login. */
+    if (!script_initialized || !mouse_bridge_active) {
+        initialize_playtools(L);
+        if (!script_initialized || !mouse_bridge_active) return;
+    }
     mouse_sample_frame();
     if (mouse_frame == last_ui_input_frame) return;
     int before = gettop(L);
@@ -986,6 +1084,8 @@ static void process_native_input(lua_State *L) {
     if (strcmp(luatypename(L, luatype(L, -1)), "function") == 0) {
         last_ui_input_frame = mouse_frame;
         original_pcall(L, 0, 0, 0);
+    } else {
+        script_initialized = false;
     }
     settop(L, before);
 }
@@ -996,7 +1096,7 @@ static int playtools_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
     bool nested = entering;
     entering = true;
     int result = fn(L, nargs, nresults, errfunc);
-    if (!nested && result == 0 && pthread_main_np()) { initialize_playtools(L); process_native_input(L); }
+    if (!nested && result == 0 && pthread_main_np()) process_native_input(L);
     entering = nested;
     return result;
 }

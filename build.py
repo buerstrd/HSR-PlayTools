@@ -52,7 +52,7 @@ def wait_for_game(app, env, stopped_pid=None):
     raise RuntimeError(f'Timed out waiting for the game to {action}.')
 
 
-def deploy_plugin(output, build_dir, env):
+def deploy_plugin(output, build_dir, env, *, restart=True):
     container = pathlib.Path.home().resolve() / 'Library/Containers/io.playcover.PlayCover'
     app = container / 'Applications' / f'{BUNDLE_ID}.app'
     canonical = container / 'PlayTools/UserPlugins' / BUNDLE_ID / PLUGIN_NAME
@@ -70,11 +70,15 @@ def deploy_plugin(output, build_dir, env):
     previous_canonical = build_dir / 'previous-canonical.dylib'
     shutil.copy2(output, staged_canonical)
     shutil.copy2(output, staged_installed)
-    shutil.copy2(canonical, previous_canonical)
     subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
                     str(staged_installed)], check=True, env=env)
     subprocess.run(['/usr/bin/codesign', '--verify', str(staged_installed)], check=True, env=env)
 
+    if (canonical.read_bytes() == staged_canonical.read_bytes()
+            and installed.read_bytes() == staged_installed.read_bytes()):
+        print('PlayCover plugin copies are already current.')
+        return
+    shutil.copy2(canonical, previous_canonical)
     # Atomic replacement keeps the old inode available to a running game.
     staged_canonical.replace(canonical)
     try:
@@ -84,6 +88,9 @@ def deploy_plugin(output, build_dir, env):
         raise
     print(f'Updated PlayCover plugin copies for {BUNDLE_ID}.', flush=True)
 
+    if not restart:
+        print('Automatic restart disabled. The update applies on the next launch.')
+        return
     pid = installed_game_process(app, env)
     if not pid:
         print('The game will load the update on its next launch.')
@@ -97,7 +104,7 @@ def deploy_plugin(output, build_dir, env):
     print(f'The game restarted (PID {new_pid}).')
 
 
-def build(build_dir):
+def build(build_dir, *, restart=True):
     env = os.environ.copy()
     temporary = str(build_dir)
     env.update(TMPDIR=temporary, TMP=temporary, TEMP=temporary,
@@ -129,18 +136,19 @@ def build(build_dir):
         raise RuntimeError('Embedded Lua verification failed')
     candidate.replace(output)
     print(f'Completed: {output}; embedded Lua: {len(source)} bytes', flush=True)
-    deploy_plugin(output, build_dir, env)
+    deploy_plugin(output, build_dir, env, restart=restart)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['build'])
-    parser.parse_args()
+    parser.add_argument('--no-restart', action='store_true', help='Update installed copies without restarting the game.')
+    args = parser.parse_args()
     directory = os.open(ROOT, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
         with tempfile.TemporaryDirectory(dir=ROOT, prefix='.hsr-plugin-build-') as temporary:
-            build(pathlib.Path(temporary))
+            build(pathlib.Path(temporary), restart=not args.no_restart)
     finally:
         os.close(directory)
 
