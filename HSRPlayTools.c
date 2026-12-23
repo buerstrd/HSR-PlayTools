@@ -7,10 +7,42 @@
 #include <unistd.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
-/* Fixed addresses applied when UnityFramework loads. */
 #include <stdint.h>
-#define HSR_ENTRY 0xfed5bf0ULL
-#define HSR_PC_MODE 0x253eae4ULL
+// Only exact, verified arm64 UnityFramework builds may install the bridge.
+// The entry trampoline copies four instructions verbatim, so the prologue
+// must also match the inspected position-independent instructions.
+typedef struct {
+    uint8_t uuid[16];
+    uintptr_t entry, pc_mode, input_table;
+    uint32_t entry_words[4], pc_words[2];
+} UnityLayout;
+
+static const UnityLayout unity48 = { // 4.8.0
+        {0x4e, 0x62, 0xc6, 0xf8, 0x31, 0x44, 0x3a, 0xad, 0xb0, 0x71, 0x51, 0x10, 0xe0, 0xb6, 0x55, 0xc4},
+        0x1015ba50, 0x2858744, 0x166ce5e0,
+        {0xd10103ff, 0xa90157f6, 0xa9024ff4, 0xa9037bfd}, {0xa9be4ff4, 0xa9017bfd}
+    };
+
+static bool verified_layout(const struct mach_header *header, uintptr_t base) {
+    if (header->magic!=MH_MAGIC_64 || header->cputype!=CPU_TYPE_ARM64 ||
+        (uintptr_t)header!=base) return false;
+    const uint8_t *p=(const uint8_t *)header+sizeof(struct mach_header_64);
+    size_t remaining=header->sizeofcmds;
+    for (uint32_t i=0;i<header->ncmds;i++) {
+        if (remaining<sizeof(struct load_command)) return false;
+        const struct load_command *cmd=(const void *)p;
+        if (cmd->cmdsize<sizeof(*cmd) || cmd->cmdsize>remaining) return false;
+        if (cmd->cmd==LC_UUID && cmd->cmdsize==sizeof(struct uuid_command)) {
+            const struct uuid_command *id=(const void *)p;
+            return !memcmp(id->uuid,unity48.uuid,sizeof(unity48.uuid)) &&
+                   !memcmp((const void *)(base+unity48.entry),unity48.entry_words,sizeof(unity48.entry_words)) &&
+                   !memcmp((const void *)(base+unity48.pc_mode),unity48.pc_words,sizeof(unity48.pc_words));
+        }
+        remaining-=cmd->cmdsize;
+        p+=cmd->cmdsize;
+    }
+    return false;
+}
 
 #include "embedded_lua.h"
 
@@ -851,7 +883,13 @@ static int mouse_dimensions(lua_State *L) {
 static bool install_mouse_bridge(void) {
     if (mouse_bridge_active) return true;
     if (!unity_slide || !pthread_main_np()) return false;
-    uintptr_t table = unity_slide + 0x1656d2b0;
+    uintptr_t table = unity_slide + unity48.input_table;
+    // Verify the whole set before installing any callbacks.
+    static const uint16_t slots[] = {0x4e38, 0xc50, 0xc48, 0xd88, 0xd90, 0xcf0, 0x96a8, 0x96b8, 0xc10, 0xc20, 0xc38, 0xc70, 0xc78, 0xc80, 0xbf8, 0xc08};
+    for (size_t i=0; i<sizeof(slots)/sizeof(slots[0]); i++) {
+        uintptr_t offset=*(uintptr_t *)(table+slots[i])-unity_slide;
+        if ((offset&3) || offset<0x4000 || offset>=0x1312eaf0) return false;
+    }
     Class events = objc_getClass("NSEvent");
     if (!events) return false;
     initialize_managed_keys();
@@ -1003,38 +1041,38 @@ static bool install_mouse_bridge(void) {
         ((id)events, sel_registerName("addLocalMonitorForEventsMatchingMask:handler:"), mask, handler);
     if (!mouse_monitor) return false;
     ((id (*)(id, SEL))objc_msgSend)(mouse_monitor, sel_registerName("retain"));
-    unity_frame_count = (void *)*(uintptr_t *)(table + 0x5740);
-    original_axis_raw = (void *)*(uintptr_t *)(table + 0xd90);
-    original_axis = (void *)*(uintptr_t *)(table + 0xd88);
-    original_mouse_position = (void *)*(uintptr_t *)(table + 0xec8);
-    original_scroll_delta = (void *)*(uintptr_t *)(table + 0xed0);
-    __atomic_store_n((uintptr_t *)(table + 0xd90), (uintptr_t)native_axis_raw, __ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table + 0xd88), (uintptr_t)native_axis, __ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table + 0xec8), (uintptr_t)native_mouse_position, __ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table + 0xed0), (uintptr_t)native_scroll_delta, __ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table + 0xe30), (uintptr_t)native_mouse_present, __ATOMIC_RELEASE);
-    original_cursor_visible = (void *)*(uintptr_t *)(table + 0x1e68);
-    original_cursor_lock = (void *)*(uintptr_t *)(table + 0x1e78);
-    __atomic_store_n((uintptr_t *)(table + 0x1e68), (uintptr_t)native_cursor_visible, __ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table + 0x1e78), (uintptr_t)native_cursor_lock, __ATOMIC_RELEASE);
-    original_key_held = (void *)*(uintptr_t *)(table+0xd50);
-    original_key_up = (void *)*(uintptr_t *)(table+0xd60);
-    original_key_down = (void *)*(uintptr_t *)(table+0xd78);
-    original_button_held = (void *)*(uintptr_t *)(table+0xdb0);
-    original_button_down = (void *)*(uintptr_t *)(table+0xdb8);
-    original_button_up = (void *)*(uintptr_t *)(table+0xdc0);
-    __atomic_store_n((uintptr_t *)(table+0xd50),(uintptr_t)native_key_held,__ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table+0xd60),(uintptr_t)native_key_up,__ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table+0xd78),(uintptr_t)native_key_down,__ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table+0xdb0),(uintptr_t)native_button_held,__ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table+0xdb8),(uintptr_t)native_button_down,__ATOMIC_RELEASE);
-    __atomic_store_n((uintptr_t *)(table+0xdc0),(uintptr_t)native_button_up,__ATOMIC_RELEASE);
+    unity_frame_count = (void *)*(uintptr_t *)(table + 0x4e38);
+    original_axis_raw = (void *)*(uintptr_t *)(table + 0xc50);
+    original_axis = (void *)*(uintptr_t *)(table + 0xc48);
+    original_mouse_position = (void *)*(uintptr_t *)(table + 0xd88);
+    original_scroll_delta = (void *)*(uintptr_t *)(table + 0xd90);
+    __atomic_store_n((uintptr_t *)(table + 0xc50), (uintptr_t)native_axis_raw, __ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table + 0xc48), (uintptr_t)native_axis, __ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table + 0xd88), (uintptr_t)native_mouse_position, __ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table + 0xd90), (uintptr_t)native_scroll_delta, __ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table + 0xcf0), (uintptr_t)native_mouse_present, __ATOMIC_RELEASE);
+    original_cursor_visible = (void *)*(uintptr_t *)(table + 0x96a8);
+    original_cursor_lock = (void *)*(uintptr_t *)(table + 0x96b8);
+    __atomic_store_n((uintptr_t *)(table + 0x96a8), (uintptr_t)native_cursor_visible, __ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table + 0x96b8), (uintptr_t)native_cursor_lock, __ATOMIC_RELEASE);
+    original_key_held = (void *)*(uintptr_t *)(table+0xc10);
+    original_key_up = (void *)*(uintptr_t *)(table+0xc20);
+    original_key_down = (void *)*(uintptr_t *)(table+0xc38);
+    original_button_held = (void *)*(uintptr_t *)(table+0xc70);
+    original_button_down = (void *)*(uintptr_t *)(table+0xc78);
+    original_button_up = (void *)*(uintptr_t *)(table+0xc80);
+    __atomic_store_n((uintptr_t *)(table+0xc10),(uintptr_t)native_key_held,__ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table+0xc20),(uintptr_t)native_key_up,__ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table+0xc38),(uintptr_t)native_key_down,__ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table+0xc70),(uintptr_t)native_button_held,__ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table+0xc78),(uintptr_t)native_button_down,__ATOMIC_RELEASE);
+    __atomic_store_n((uintptr_t *)(table+0xc80),(uintptr_t)native_button_up,__ATOMIC_RELEASE);
     // UnityEngine.Gyroscope.gravity_Internal_Injected
-    original_gyro_gravity = (void *)*(uintptr_t *)(table + 0xd38);
-    __atomic_store_n((uintptr_t *)(table + 0xd38), (uintptr_t)native_gyro_gravity, __ATOMIC_RELEASE);
+    original_gyro_gravity = (void *)*(uintptr_t *)(table + 0xbf8);
+    __atomic_store_n((uintptr_t *)(table + 0xbf8), (uintptr_t)native_gyro_gravity, __ATOMIC_RELEASE);
     // UnityEngine.Gyroscope.attitude_Internal_Injected
-    original_gyro_attitude = (void *)*(uintptr_t *)(table + 0xd48);
-    __atomic_store_n((uintptr_t *)(table + 0xd48), (uintptr_t)native_gyro_attitude, __ATOMIC_RELEASE);
+    original_gyro_attitude = (void *)*(uintptr_t *)(table + 0xc08);
+    __atomic_store_n((uintptr_t *)(table + 0xc08), (uintptr_t)native_gyro_attitude, __ATOMIC_RELEASE);
     install_cursor_capture();
     mouse_bridge_active = true;
     return true;
@@ -1152,7 +1190,6 @@ static int playtools_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
 
 /* dyld supplies the image before its game initialization runs. */
 static void image_added(const struct mach_header *header, intptr_t slide) {
-    // Select the target module by path, without UUID or instruction checks.
     bool target=false;
     for (uint32_t i=0;i<_dyld_image_count();i++) {
         if (_dyld_get_image_header(i)!=header) continue;
@@ -1163,17 +1200,18 @@ static void image_added(const struct mach_header *header, intptr_t slide) {
     if (!target) return;
     uintptr_t base = (uintptr_t)slide;
     if (original_pcall) return;
+    if (!verified_layout(header,base)) return;
     unity_slide = base;
-    void *trampoline=runtime_trampoline((void *)(base+HSR_ENTRY));
+    void *trampoline=runtime_trampoline((void *)(base+unity48.entry));
     if (!trampoline) return;
     original_pcall=(PCall)trampoline;
     const uint32_t pc_code[]={0x52800020,0xd65f03c0};
-    if (!runtime_write((void *)(base+HSR_PC_MODE),pc_code,sizeof(pc_code))) {
+    if (!runtime_write((void *)(base+unity48.pc_mode),pc_code,sizeof(pc_code))) {
         original_pcall=NULL; return;
     }
     unsigned char branch[16];
     runtime_jump(branch,(uintptr_t)playtools_pcall);
-    if (!runtime_write((void *)(base+HSR_ENTRY),branch,sizeof(branch))) {
+    if (!runtime_write((void *)(base+unity48.entry),branch,sizeof(branch))) {
         original_pcall=NULL; return;
     }
 }
